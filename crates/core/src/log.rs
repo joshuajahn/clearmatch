@@ -26,11 +26,26 @@ impl<T: Serialize + DeserializeOwned> LogWriter<T> {
     /// Open (or create) a log for appending. Any torn tail is truncated.
     /// Returns the writer and the number of valid records already present.
     pub fn open(path: &Path) -> io::Result<Self> {
-        let (valid_bytes, records) = if path.exists() { scan::<T>(path)? } else { (0, 0) };
-        let mut f = OpenOptions::new().create(true).read(true).write(true).truncate(false).open(path)?;
+        let (valid_bytes, records) = if path.exists() {
+            scan::<T>(path)?
+        } else {
+            (0, 0)
+        };
+        let mut f = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(path)?;
         f.set_len(valid_bytes)?;
         f.seek(SeekFrom::End(0))?;
-        Ok(LogWriter { w: BufWriter::with_capacity(1 << 20, f), records, pos: valid_bytes, buf: Vec::new(), _t: PhantomData })
+        Ok(LogWriter {
+            w: BufWriter::with_capacity(1 << 20, f),
+            records,
+            pos: valid_bytes,
+            buf: Vec::new(),
+            _t: PhantomData,
+        })
     }
 
     pub fn records(&self) -> u64 {
@@ -104,7 +119,12 @@ impl<T: DeserializeOwned> LogReader<T> {
     pub fn open_at(path: &Path, offset: u64) -> io::Result<Self> {
         let mut f = File::open(path)?;
         f.seek(SeekFrom::Start(offset))?;
-        Ok(LogReader { r: BufReader::with_capacity(1 << 20, f), offset, buf: Vec::new(), _t: PhantomData })
+        Ok(LogReader {
+            r: BufReader::with_capacity(1 << 20, f),
+            offset,
+            buf: Vec::new(),
+            _t: PhantomData,
+        })
     }
 
     pub fn offset(&self) -> u64 {
@@ -133,7 +153,9 @@ impl<T: DeserializeOwned> LogReader<T> {
     pub fn next_record(&mut self) -> io::Result<Option<T>> {
         match self.next_raw()? {
             None => Ok(None),
-            Some(()) => bincode::deserialize(&self.buf).map(Some).map_err(io::Error::other),
+            Some(()) => bincode::deserialize(&self.buf)
+                .map(Some)
+                .map_err(io::Error::other),
         }
     }
 }

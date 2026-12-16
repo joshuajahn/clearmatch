@@ -8,7 +8,18 @@ const S: Nanos = 1_000_000_000;
 struct G(u64);
 impl G {
     #[allow(clippy::too_many_arguments)]
-    fn ev(&mut self, source: Source, action: Action, id: u64, version: u32, t: Nanos, qty: i64, oref: u64, vref: u64, sym: &str) -> Event {
+    fn ev(
+        &mut self,
+        source: Source,
+        action: Action,
+        id: u64,
+        version: u32,
+        t: Nanos,
+        qty: i64,
+        oref: u64,
+        vref: u64,
+        sym: &str,
+    ) -> Event {
         self.0 += 1;
         Event {
             source,
@@ -53,10 +64,50 @@ fn late_print_amend_does_not_panic_after_gc() {
     let mut g = G(0);
     let (out, _) = run(&[
         g.ev(Source::Exchange, Action::New, 500, 1, 0, 100, 0, 0, "AAPL"),
-        g.ev(Source::Broker, Action::New, 50, 1, 2 * S, 100, 0, 500, "AAPL"),
-        g.ev(Source::Internal, Action::New, 1, 1, 2 * S, 100, 0, 0, "AAPL"),
-        g.ev(Source::Internal, Action::New, 99, 1, 10 * S + S / 2, 1, 0, 0, "ZZZ"),
-        g.ev(Source::Exchange, Action::Amend, 500, 2, 9 * S, 100, 0, 0, "AAPL"),
+        g.ev(
+            Source::Broker,
+            Action::New,
+            50,
+            1,
+            2 * S,
+            100,
+            0,
+            500,
+            "AAPL",
+        ),
+        g.ev(
+            Source::Internal,
+            Action::New,
+            1,
+            1,
+            2 * S,
+            100,
+            0,
+            0,
+            "AAPL",
+        ),
+        g.ev(
+            Source::Internal,
+            Action::New,
+            99,
+            1,
+            10 * S + S / 2,
+            1,
+            0,
+            0,
+            "ZZZ",
+        ),
+        g.ev(
+            Source::Exchange,
+            Action::Amend,
+            500,
+            2,
+            9 * S,
+            100,
+            0,
+            0,
+            "AAPL",
+        ),
         g.ev(Source::Internal, Action::New, 98, 1, 14 * S, 1, 0, 0, "ZZZ"),
     ]);
     assert!(!kinds(&out).contains(&BreakKind::VenueMismatch));
@@ -69,8 +120,28 @@ fn broken_groups_are_garbage_collected() {
     let (_, e) = run(&[
         g.ev(Source::Internal, Action::New, 1, 1, 0, 100, 0, 0, "AAPL"),
         g.ev(Source::Broker, Action::New, 50, 1, 0, 60, 1, 0, "AAPL"),
-        g.ev(Source::Internal, Action::New, 99, 1, 100 * S, 1, 0, 0, "ZZZ"),
-        g.ev(Source::Internal, Action::New, 98, 1, 200 * S, 1, 0, 0, "ZZZ"),
+        g.ev(
+            Source::Internal,
+            Action::New,
+            99,
+            1,
+            100 * S,
+            1,
+            0,
+            0,
+            "ZZZ",
+        ),
+        g.ev(
+            Source::Internal,
+            Action::New,
+            98,
+            1,
+            200 * S,
+            1,
+            0,
+            0,
+            "ZZZ",
+        ),
     ]);
     // Only the latest marker booking (98) and possibly 99's leftovers may remain.
     assert!(e.live_records() <= 1, "live records: {}", e.live_records());
@@ -85,10 +156,23 @@ fn print_unlinked_after_its_deadline_still_breaks() {
         g.ev(Source::Exchange, Action::New, 500, 1, 0, 100, 0, 0, "AAPL"),
         g.ev(Source::Broker, Action::New, 50, 1, 0, 100, 0, 500, "AAPL"),
         g.ev(Source::Internal, Action::New, 99, 1, 5 * S, 1, 0, 0, "ZZZ"),
-        g.ev(Source::Broker, Action::Cancel, 50, 2, 4 * S, 100, 0, 500, "AAPL"),
+        g.ev(
+            Source::Broker,
+            Action::Cancel,
+            50,
+            2,
+            4 * S,
+            100,
+            0,
+            500,
+            "AAPL",
+        ),
         g.ev(Source::Internal, Action::New, 98, 1, 30 * S, 1, 0, 0, "ZZZ"),
     ]);
-    assert!(kinds(&out).contains(&BreakKind::MissingBrokerConfirm), "{out:?}");
+    assert!(
+        kinds(&out).contains(&BreakKind::MissingBrokerConfirm),
+        "{out:?}"
+    );
 }
 
 #[test]
@@ -100,7 +184,11 @@ fn ambiguity_resolved_by_cancel_is_retried() {
         g.ev(Source::Internal, Action::New, 1, 1, S, 100, 0, 0, "AAPL"),
         g.ev(Source::Broker, Action::Cancel, 51, 2, S, 100, 0, 0, "AAPL"),
     ]);
-    assert!(out.iter().any(|o| matches!(o, Outcome::Matched { internal: 1, .. })), "{out:?}");
+    assert!(
+        out.iter()
+            .any(|o| matches!(o, Outcome::Matched { internal: 1, .. })),
+        "{out:?}"
+    );
 }
 
 #[test]
@@ -117,7 +205,10 @@ fn late_fill_resolves_missing_broker_confirm() {
     }
     e.flush(&mut out);
     let o: Vec<Outcome> = out.into_iter().map(|o| o.outcome).collect();
-    assert!(o.iter().any(|x| matches!(x, Outcome::Reopened { .. })), "{o:?}");
+    assert!(
+        o.iter().any(|x| matches!(x, Outcome::Reopened { .. })),
+        "{o:?}"
+    );
     assert_eq!(e.stats().venue_verified, 1);
 }
 
@@ -128,10 +219,15 @@ fn output_log_ahead_of_input_wal_is_truncated_on_recovery() {
     let mut g = G(0);
     let dir = std::env::temp_dir().join(format!("clearmatch-reg-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
-    let d = Durability { sync_every: 1000, snapshot_every: 1000 };
+    let d = Durability {
+        sync_every: 1000,
+        snapshot_every: 1000,
+    };
     let (mut p, _) = Pipeline::open(&dir, Config::default(), d).unwrap();
-    p.ingest(&g.ev(Source::Internal, Action::New, 1, 1, 0, 100, 0, 0, "AAPL")).unwrap();
-    p.ingest(&g.ev(Source::Broker, Action::New, 50, 1, 0, 100, 0, 0, "AAPL")).unwrap();
+    p.ingest(&g.ev(Source::Internal, Action::New, 1, 1, 0, 100, 0, 0, "AAPL"))
+        .unwrap();
+    p.ingest(&g.ev(Source::Broker, Action::New, 50, 1, 0, 100, 0, 0, "AAPL"))
+        .unwrap();
     p.crash().unwrap();
     let inp = dir.join("input.cmlog");
     let bytes = std::fs::read(&inp).unwrap();
@@ -139,7 +235,8 @@ fn output_log_ahead_of_input_wal_is_truncated_on_recovery() {
     std::fs::write(&inp, &bytes[..first]).unwrap();
 
     let (mut p, _) = Pipeline::open(&dir, Config::default(), d).unwrap();
-    p.ingest(&g.ev(Source::Broker, Action::New, 51, 1, 0, 100, 0, 0, "AAPL")).unwrap();
+    p.ingest(&g.ev(Source::Broker, Action::New, 51, 1, 0, 100, 0, 0, "AAPL"))
+        .unwrap();
     p.finish().unwrap();
     let outs = read_outputs(&dir.join("output.cmlog")).unwrap();
     let matched: Vec<_> = outs
@@ -157,7 +254,17 @@ fn output_log_ahead_of_input_wal_is_truncated_on_recovery() {
 fn redelivered_old_duplicate_is_not_a_late_event() {
     let mut g = G(0);
     let a = g.ev(Source::Internal, Action::New, 1, 1, S, 1, 0, 0, "AAPL");
-    let far = g.ev(Source::Internal, Action::New, 2, 1, S + 10 * S + S / 2, 1, 0, 0, "ZZZ");
+    let far = g.ev(
+        Source::Internal,
+        Action::New,
+        2,
+        1,
+        S + 10 * S + S / 2,
+        1,
+        0,
+        0,
+        "ZZZ",
+    );
     let (out, e) = run(&[a.clone(), far, a]);
     assert!(!kinds(&out).contains(&BreakKind::LateEvent), "{out:?}");
     assert_eq!(e.stats().duplicates, 1);

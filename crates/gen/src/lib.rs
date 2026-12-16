@@ -8,7 +8,9 @@
 //! Everything is driven by a ChaCha RNG seeded from [`GenConfig::seed`], so a
 //! given config always yields the identical event stream.
 
-use clearmatch_core::{Action, BreakKind, Event, Nanos, Outcome, Output, Price, Qty, Side, Source, Symbol};
+use clearmatch_core::{
+    Action, BreakKind, Event, Nanos, Outcome, Output, Price, Qty, Side, Source, Symbol,
+};
 use rand::{seq::SliceRandom, Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 use serde::{Deserialize, Serialize};
@@ -142,9 +144,18 @@ const TICK: i64 = 100;
 
 pub fn generate(cfg: &GenConfig) -> Dataset {
     let mut rng = ChaCha8Rng::seed_from_u64(cfg.seed);
-    let symbols: Vec<Symbol> = (0..cfg.symbols).map(|i| Symbol::new(&format!("S{i:04}"))).collect();
-    let mut px: Vec<i64> = (0..cfg.symbols).map(|_| rng.gen_range(20..500) * 1_000_000).collect();
-    let mut ids = Ids { internal: 0, fill: 0, print: 0, ev: [0; 3] };
+    let symbols: Vec<Symbol> = (0..cfg.symbols)
+        .map(|i| Symbol::new(&format!("S{i:04}")))
+        .collect();
+    let mut px: Vec<i64> = (0..cfg.symbols)
+        .map(|_| rng.gen_range(20..500) * 1_000_000)
+        .collect();
+    let mut ids = Ids {
+        internal: 0,
+        fill: 0,
+        print: 0,
+        ev: [0; 3],
+    };
     let mut truth = Truth::default();
     // (arrival time, tiebreak, event)
     let mut out: Vec<(Nanos, u64, Event)> = Vec::new();
@@ -165,14 +176,22 @@ pub fn generate(cfg: &GenConfig) -> Dataset {
         px[si] = (px[si] + rng.gen_range(-5..=5) * 10_000).max(1_000_000);
         let mid = px[si];
         let account = rng.gen_range(1..=cfg.accounts);
-        let side = if rng.gen_bool(0.5) { Side::Buy } else { Side::Sell };
+        let side = if rng.gen_bool(0.5) {
+            Side::Buy
+        } else {
+            Side::Sell
+        };
 
         // Broker fills: executed in the second before the parent is booked.
         let k = rng.gen_range(1..=cfg.max_fills);
         let lot = rng.gen_bool(0.6);
         let mut fills: Vec<(Nanos, i64, i64)> = (0..k)
             .map(|_| {
-                let q = if lot { rng.gen_range(1..=20) * 100 } else { rng.gen_range(1..=2_500) };
+                let q = if lot {
+                    rng.gen_range(1..=20) * 100
+                } else {
+                    rng.gen_range(1..=2_500)
+                };
                 let p = mid + rng.gen_range(-500..=500) * TICK;
                 (t - rng.gen_range(0..1_000) * MS, q, p)
             })
@@ -230,7 +249,11 @@ pub fn generate(cfg: &GenConfig) -> Dataset {
             let wrong = mk_internal(&mut ids, Action::New, iid, 1, account, qty * 2);
             push(&mut out, t + internal_delay, wrong);
             let fix = mk_internal(&mut ids, Action::Amend, iid, 2, account, qty);
-            push(&mut out, t + internal_delay + rng.gen_range(100..800) * MS, fix);
+            push(
+                &mut out,
+                t + internal_delay + rng.gen_range(100..800) * MS,
+                fix,
+            );
             truth.internal.insert(iid, Expect::Match);
         } else if rebook {
             let wrong_acct = account % cfg.accounts + 1;
@@ -264,8 +287,16 @@ pub fn generate(cfg: &GenConfig) -> Dataset {
         } else {
             None
         };
-        let bad_px_fill = if inj == Expect::PriceBreak { Some(rng.gen_range(0..k)) } else { None };
-        let amend_fill = if broker_amend { Some(rng.gen_range(0..k)) } else { None };
+        let bad_px_fill = if inj == Expect::PriceBreak {
+            Some(rng.gen_range(0..k))
+        } else {
+            None
+        };
+        let amend_fill = if broker_amend {
+            Some(rng.gen_range(0..k))
+        } else {
+            None
+        };
         for (j, &(ft, q, p)) in fills.iter().enumerate() {
             ids.fill += 1;
             ids.print += 1;
@@ -316,10 +347,10 @@ pub fn generate(cfg: &GenConfig) -> Dataset {
                 continue;
             }
             // Price breaks and qty breaks on a single fill are visible to the venue check too.
-            if bad_px_fill == Some(j) || (inj == Expect::QtyBreak && k == 1) {
-                if !truth.unverified_fills.contains(&fid) {
-                    truth.venue_mismatch_fills.insert(fid);
-                }
+            if (bad_px_fill == Some(j) || (inj == Expect::QtyBreak && k == 1))
+                && !truth.unverified_fills.contains(&fid)
+            {
+                truth.venue_mismatch_fills.insert(fid);
             }
             let fill_ev = Event {
                 source: Source::Broker,
@@ -456,10 +487,16 @@ impl Report {
         ratio(self.detected_breaks, self.expected_breaks)
     }
     pub fn break_precision(&self) -> f64 {
-        ratio(self.detected_breaks, self.detected_breaks + self.false_breaks)
+        ratio(
+            self.detected_breaks,
+            self.detected_breaks + self.false_breaks,
+        )
     }
     pub fn match_rate(&self) -> f64 {
-        ratio(self.true_matches, self.true_matches + self.false_breaks + self.undecided_expected_match())
+        ratio(
+            self.true_matches,
+            self.true_matches + self.false_breaks + self.undecided_expected_match(),
+        )
     }
     fn undecided_expected_match(&self) -> u64 {
         0
@@ -489,7 +526,13 @@ pub fn evaluate(truth: &Truth, outputs: &[Output]) -> Report {
             Outcome::Unmatched { internal, .. } => {
                 verdict.insert(*internal, Verdict::Undecided);
             }
-            Outcome::Break { break_id, kind, internal, fills, .. } => {
+            Outcome::Break {
+                break_id,
+                kind,
+                internal,
+                fills,
+                ..
+            } => {
                 *rep.breaks_by_kind.entry(format!("{kind:?}")).or_default() += 1;
                 if let Some(i) = internal {
                     if !matches!(kind, BreakKind::UnverifiedFill | BreakKind::VenueMismatch) {
@@ -532,7 +575,9 @@ pub fn evaluate(truth: &Truth, outputs: &[Output]) -> Report {
             rep.ambiguous += 1;
         }
         if exp != Expect::Match {
-            *rep.confusion.entry(format!("{exp:?} -> {v:?}")).or_default() += 1;
+            *rep.confusion
+                .entry(format!("{exp:?} -> {v:?}"))
+                .or_default() += 1;
         }
         match (exp, v) {
             (Expect::Match, Verdict::Matched) => rep.true_matches += 1,
@@ -567,10 +612,15 @@ pub fn evaluate(truth: &Truth, outputs: &[Output]) -> Report {
         .iter()
         .filter(|f| fill_breaks.get(f).is_some_and(|s| !s.is_empty()))
         .count() as u64;
-    let venue_truth: BTreeSet<u64> = truth.unverified_fills.union(&truth.venue_mismatch_fills).copied().collect();
+    let venue_truth: BTreeSet<u64> = truth
+        .unverified_fills
+        .union(&truth.venue_mismatch_fills)
+        .copied()
+        .collect();
     rep.venue_expected = venue_truth.len() as u64;
     for (f, kinds) in &fill_breaks {
-        let venue = kinds.contains(&BreakKind::UnverifiedFill) || kinds.contains(&BreakKind::VenueMismatch);
+        let venue =
+            kinds.contains(&BreakKind::UnverifiedFill) || kinds.contains(&BreakKind::VenueMismatch);
         if !venue {
             continue;
         }

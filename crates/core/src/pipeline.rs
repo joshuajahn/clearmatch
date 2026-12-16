@@ -56,7 +56,10 @@ pub struct Durability {
 
 impl Default for Durability {
     fn default() -> Self {
-        Durability { sync_every: 1_000, snapshot_every: 250_000 }
+        Durability {
+            sync_every: 1_000,
+            snapshot_every: 250_000,
+        }
     }
 }
 
@@ -109,7 +112,10 @@ impl Pipeline {
             since_snapshot: 0,
             scratch: Vec::new(),
         };
-        let mut rec = Recovery { snapshot_input_records: in_records, ..Default::default() };
+        let mut rec = Recovery {
+            snapshot_input_records: in_records,
+            ..Default::default()
+        };
         // Replay the tail of the input log that the snapshot does not cover.
         p.input.flush()?;
         let mut reader = LogReader::<Event>::open_at(&dir.join("input.cmlog"), in_bytes)?;
@@ -131,7 +137,11 @@ impl Pipeline {
                 skipped += 1;
                 continue;
             }
-            debug_assert_eq!(o.seq, self.persisted_out + 1, "output stream must be gap-free");
+            debug_assert_eq!(
+                o.seq,
+                self.persisted_out + 1,
+                "output stream must be gap-free"
+            );
             self.output.append(&o)?;
             self.persisted_out = o.seq;
             written += 1;
@@ -170,7 +180,10 @@ impl Pipeline {
             input_bytes: self.input.position(),
             engine: self.engine.snapshot(),
         };
-        write_atomic(&self.dir.join("engine.snap"), &bincode::serialize(&snap).map_err(io::Error::other)?)?;
+        write_atomic(
+            &self.dir.join("engine.snap"),
+            &bincode::serialize(&snap).map_err(io::Error::other)?,
+        )?;
         self.since_snapshot = 0;
         Ok(())
     }

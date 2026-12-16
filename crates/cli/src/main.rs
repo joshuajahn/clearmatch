@@ -9,11 +9,15 @@ use clearmatch_core::{Config, Engine, Event, Outcome, Output};
 use clearmatch_gen::{evaluate, generate, GenConfig, Report};
 use hdrhistogram::Histogram;
 use serde::Serialize;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 #[derive(Parser)]
-#[command(name = "clearmatch", version, about = "Deterministic real-time trade reconciliation")]
+#[command(
+    name = "clearmatch",
+    version,
+    about = "Deterministic real-time trade reconciliation"
+)]
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,
@@ -58,7 +62,11 @@ impl GenArgs {
         let mut c = if self.clean {
             GenConfig::clean(self.seed, self.trades)
         } else {
-            GenConfig { seed: self.seed, trades: self.trades, ..Default::default() }
+            GenConfig {
+                seed: self.seed,
+                trades: self.trades,
+                ..Default::default()
+            }
         };
         if let Some(v) = self.symbols {
             c.symbols = v;
@@ -165,19 +173,47 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.cmd {
         Cmd::Gen { g, out } => cmd_gen(&g, &out),
-        Cmd::Run { input, dir, sync_every, snapshot_every, crash_after, print } => {
-            cmd_run(&input, &dir, Durability { sync_every, snapshot_every }, crash_after, print)
-        }
+        Cmd::Run {
+            input,
+            dir,
+            sync_every,
+            snapshot_every,
+            crash_after,
+            print,
+        } => cmd_run(
+            &input,
+            &dir,
+            Durability {
+                sync_every,
+                snapshot_every,
+            },
+            crash_after,
+            print,
+        ),
         Cmd::Show { log, limit, breaks } => cmd_show(&log, limit, breaks),
         Cmd::Eval { g } => cmd_eval(&g),
-        Cmd::Bench { g, reps, durable, sync_every, snapshot_every, json } => {
-            cmd_bench(&g, reps, durable, Durability { sync_every, snapshot_every }, json)
-        }
+        Cmd::Bench {
+            g,
+            reps,
+            durable,
+            sync_every,
+            snapshot_every,
+            json,
+        } => cmd_bench(
+            &g,
+            reps,
+            durable,
+            Durability {
+                sync_every,
+                snapshot_every,
+            },
+            json,
+        ),
         Cmd::CrashTest { g, crashes, dir } => cmd_crash_test(&g, crashes, &dir),
     }
 }
 
-fn cmd_gen(g: &GenArgs, out: &PathBuf) -> Result<()> {
+fn cmd_gen(g: &GenArgs, out: &Path) -> Result<()> {
     if let Some(p) = out.parent() {
         std::fs::create_dir_all(p)?;
     }
@@ -188,11 +224,22 @@ fn cmd_gen(g: &GenArgs, out: &PathBuf) -> Result<()> {
         w.append(e)?;
     }
     w.sync()?;
-    eprintln!("wrote {} events ({} internal trades) to {}", ds.events.len(), g.trades, out.display());
+    eprintln!(
+        "wrote {} events ({} internal trades) to {}",
+        ds.events.len(),
+        g.trades,
+        out.display()
+    );
     Ok(())
 }
 
-fn cmd_run(input: &PathBuf, dir: &PathBuf, dur: Durability, crash_after: Option<u64>, print: bool) -> Result<()> {
+fn cmd_run(
+    input: &Path,
+    dir: &Path,
+    dur: Durability,
+    crash_after: Option<u64>,
+    print: bool,
+) -> Result<()> {
     let (mut p, rec) = Pipeline::open(dir, Config::default(), dur)?;
     let start_at = rec.snapshot_input_records + rec.replayed_events;
     if start_at > 0 {
@@ -201,7 +248,8 @@ fn cmd_run(input: &PathBuf, dir: &PathBuf, dur: Durability, crash_after: Option<
             rec.snapshot_input_records, rec.replayed_events, rec.regenerated_outputs, rec.skipped_duplicate_outputs
         );
     }
-    let reader = LogReader::<Event>::open(input).with_context(|| format!("open {}", input.display()))?;
+    let reader =
+        LogReader::<Event>::open(input).with_context(|| format!("open {}", input.display()))?;
     let mut n = 0u64;
     let t0 = Instant::now();
     for ev in reader.skip(start_at as usize) {
@@ -226,7 +274,11 @@ fn cmd_run(input: &PathBuf, dir: &PathBuf, dur: Durability, crash_after: Option<
         s.duplicates
     );
     let outs = read_outputs(&dir.join("output.cmlog"))?;
-    eprintln!("output log: {} records, digest {}", outs.len(), digest_of(&outs));
+    eprintln!(
+        "output log: {} records, digest {}",
+        outs.len(),
+        digest_of(&outs)
+    );
     if print {
         for o in outs {
             println!("{}", serde_json::to_string(&o)?);
@@ -235,7 +287,7 @@ fn cmd_run(input: &PathBuf, dir: &PathBuf, dur: Durability, crash_after: Option<
     Ok(())
 }
 
-fn cmd_show(log: &PathBuf, limit: usize, breaks: bool) -> Result<()> {
+fn cmd_show(log: &Path, limit: usize, breaks: bool) -> Result<()> {
     let mut shown = 0;
     for o in LogReader::<Output>::open(log)? {
         let o = o?;
@@ -263,19 +315,35 @@ fn run_engine(cfg: &Config, events: &[Event]) -> (Vec<Output>, Engine) {
 
 fn print_report(r: &Report) {
     println!("internal trades evaluated : {}", r.internals);
-    println!("  expected to match       : {}", r.true_matches + r.false_breaks);
+    println!(
+        "  expected to match       : {}",
+        r.true_matches + r.false_breaks
+    );
     println!("    matched               : {}", r.true_matches);
     println!("    false breaks          : {}", r.false_breaks);
     println!("  expected breaks         : {}", r.expected_breaks);
-    println!("    detected              : {} (recall {:.4})", r.detected_breaks, r.break_recall());
+    println!(
+        "    detected              : {} (recall {:.4})",
+        r.detected_breaks,
+        r.break_recall()
+    );
     println!("    right break kind      : {}", r.correctly_classified);
     println!("    FALSE MATCHES         : {}", r.false_matches);
     println!("  undecided               : {}", r.undecided);
     println!("  ambiguous (escalated)   : {}", r.ambiguous);
     println!("break precision           : {:.4}", r.break_precision());
-    println!("cancelled bookings        : {} ok, {} wrong", r.cancelled_ok, r.cancelled_wrong);
-    println!("unbooked fills            : {}/{} detected", r.unbooked_detected, r.unbooked_expected);
-    println!("venue issues              : {}/{} detected, {} false", r.venue_detected, r.venue_expected, r.venue_false);
+    println!(
+        "cancelled bookings        : {} ok, {} wrong",
+        r.cancelled_ok, r.cancelled_wrong
+    );
+    println!(
+        "unbooked fills            : {}/{} detected",
+        r.unbooked_detected, r.unbooked_expected
+    );
+    println!(
+        "venue issues              : {}/{} detected, {} false",
+        r.venue_detected, r.venue_expected, r.venue_false
+    );
     println!("matches by kind           : {:?}", r.matched_by_kind);
     println!("breaks by kind            : {:?}", r.breaks_by_kind);
     println!("injected -> verdict       :");
@@ -287,7 +355,12 @@ fn print_report(r: &Report) {
 fn cmd_eval(g: &GenArgs) -> Result<()> {
     let ds = generate(&g.config());
     let (out, e) = run_engine(&g.engine(), &ds.events);
-    println!("events: {}  outputs: {}  duplicates dropped: {}", ds.events.len(), out.len(), e.stats().duplicates);
+    println!(
+        "events: {}  outputs: {}  duplicates dropped: {}",
+        ds.events.len(),
+        out.len(),
+        e.stats().duplicates
+    );
     print_report(&evaluate(&ds.truth, &out));
     Ok(())
 }
@@ -328,12 +401,28 @@ struct DurableResult {
 fn machine() -> String {
     let cpu = std::fs::read_to_string("/proc/cpuinfo")
         .ok()
-        .and_then(|s| s.lines().find(|l| l.starts_with("model name")).map(|l| l.split(':').nth(1).unwrap_or("").trim().to_string()))
+        .and_then(|s| {
+            s.lines()
+                .find(|l| l.starts_with("model name"))
+                .map(|l| l.split(':').nth(1).unwrap_or("").trim().to_string())
+        })
         .unwrap_or_else(|| "unknown".into());
-    format!("{cpu}; {} logical cores; {}", std::thread::available_parallelism().map(|n| n.get()).unwrap_or(0), std::env::consts::OS)
+    format!(
+        "{cpu}; {} logical cores; {}",
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(0),
+        std::env::consts::OS
+    )
 }
 
-fn cmd_bench(g: &GenArgs, reps: usize, durable: bool, dur: Durability, json: Option<PathBuf>) -> Result<()> {
+fn cmd_bench(
+    g: &GenArgs,
+    reps: usize,
+    durable: bool,
+    dur: Durability,
+    json: Option<PathBuf>,
+) -> Result<()> {
     let ds = generate(&g.config());
     let n = ds.events.len();
     eprintln!("generated {n} events from {} trades", g.trades);
@@ -374,7 +463,11 @@ fn cmd_bench(g: &GenArgs, reps: usize, durable: bool, dur: Durability, json: Opt
         h.record(ns.max(1))?;
         buf.clear();
     }
-    eprintln!("engine stats: {:?}; live records at end: {}", e.stats(), e.live_records());
+    eprintln!(
+        "engine stats: {:?}; live records at end: {}",
+        e.stats(),
+        e.live_records()
+    );
     let lat = Percentiles {
         p50: h.value_at_quantile(0.50),
         p90: h.value_at_quantile(0.90),
@@ -394,11 +487,21 @@ fn cmd_bench(g: &GenArgs, reps: usize, durable: bool, dur: Durability, json: Opt
         }
         p.finish()?;
         let dt = t0.elapsed().as_secs_f64();
-        let snap = std::fs::metadata(dir.join("engine.snap")).map(|m| m.len()).unwrap_or(0);
+        let snap = std::fs::metadata(dir.join("engine.snap"))
+            .map(|m| m.len())
+            .unwrap_or(0);
         let outs = read_outputs(&dir.join("output.cmlog"))?;
-        anyhow::ensure!(digest_of(&outs) == digest, "durable pipeline output differs from in-memory run");
+        anyhow::ensure!(
+            digest_of(&outs) == digest,
+            "durable pipeline output differs from in-memory run"
+        );
         let _ = std::fs::remove_dir_all(&dir);
-        Some(DurableResult { sync_every: dur.sync_every, snapshot_every: dur.snapshot_every, throughput_eps: n as f64 / dt, snapshot_bytes: snap })
+        Some(DurableResult {
+            sync_every: dur.sync_every,
+            snapshot_every: dur.snapshot_every,
+            throughput_eps: n as f64 / dt,
+            snapshot_bytes: snap,
+        })
     } else {
         None
     };
@@ -417,10 +520,18 @@ fn cmd_bench(g: &GenArgs, reps: usize, durable: bool, dur: Durability, json: Opt
         machine: machine(),
     };
     println!("events           : {}", r.events);
-    println!("throughput       : {:.0} ev/s best, {:.0} ev/s median ({} reps)", best, median, reps);
+    println!(
+        "throughput       : {:.0} ev/s best, {:.0} ev/s median ({} reps)",
+        best, median, reps
+    );
     println!(
         "latency/event    : p50 {} ns, p90 {} ns, p99 {} ns, p99.9 {} ns, max {} ns, mean {:.0} ns",
-        r.latency_ns.p50, r.latency_ns.p90, r.latency_ns.p99, r.latency_ns.p999, r.latency_ns.max, r.latency_ns.mean
+        r.latency_ns.p50,
+        r.latency_ns.p90,
+        r.latency_ns.p99,
+        r.latency_ns.p999,
+        r.latency_ns.max,
+        r.latency_ns.mean
     );
     if let Some(d) = &r.durable {
         println!(
@@ -439,7 +550,7 @@ fn cmd_bench(g: &GenArgs, reps: usize, durable: bool, dur: Durability, json: Opt
     Ok(())
 }
 
-fn cmd_crash_test(g: &GenArgs, crashes: usize, dir: &PathBuf) -> Result<()> {
+fn cmd_crash_test(g: &GenArgs, crashes: usize, dir: &Path) -> Result<()> {
     let exe = std::env::current_exe()?;
     let _ = std::fs::remove_dir_all(dir);
     std::fs::create_dir_all(dir)?;
@@ -449,7 +560,17 @@ fn cmd_crash_test(g: &GenArgs, crashes: usize, dir: &PathBuf) -> Result<()> {
 
     let run = |pdir: &PathBuf, crash_after: Option<u64>| -> Result<std::process::ExitStatus> {
         let mut c = std::process::Command::new(&exe);
-        c.args(["run", "--sync-every", "500", "--snapshot-every", "20000", "--input"]).arg(&input).arg("--dir").arg(pdir);
+        c.args([
+            "run",
+            "--sync-every",
+            "500",
+            "--snapshot-every",
+            "20000",
+            "--input",
+        ])
+        .arg(&input)
+        .arg("--dir")
+        .arg(pdir);
         if let Some(n) = crash_after {
             c.arg("--crash-after").arg(n.to_string());
         }
@@ -462,13 +583,21 @@ fn cmd_crash_test(g: &GenArgs, crashes: usize, dir: &PathBuf) -> Result<()> {
     let reference = read_outputs(&ref_dir.join("output.cmlog"))?;
 
     let crash_dir = dir.join("crashy");
-    let mut points: Vec<u64> = (1..=crashes as u64).map(|i| i * total / (crashes as u64 + 1) + (i * 7919) % 1000).collect();
+    let mut points: Vec<u64> = (1..=crashes as u64)
+        .map(|i| i * total / (crashes as u64 + 1) + (i * 7919) % 1000)
+        .collect();
     points.sort();
     for p in &points {
         let st = run(&crash_dir, Some(*p))?;
-        eprintln!("killed at event {p}: exit {:?}", st.code().map_or("signal".to_string(), |c| c.to_string()));
+        eprintln!(
+            "killed at event {p}: exit {:?}",
+            st.code().map_or("signal".to_string(), |c| c.to_string())
+        );
     }
-    anyhow::ensure!(run(&crash_dir, None)?.success(), "final recovery run failed");
+    anyhow::ensure!(
+        run(&crash_dir, None)?.success(),
+        "final recovery run failed"
+    );
     let recovered = read_outputs(&crash_dir.join("output.cmlog"))?;
     let (a, b) = (digest_of(&reference), digest_of(&recovered));
     println!("events             : {total}");

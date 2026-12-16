@@ -12,7 +12,18 @@ impl B {
         B { eid: [0; 3] }
     }
     #[allow(clippy::too_many_arguments)]
-    fn ev(&mut self, source: Source, action: Action, id: u64, version: u32, t: Nanos, qty: i64, px: &str, oref: u64, vref: u64) -> Event {
+    fn ev(
+        &mut self,
+        source: Source,
+        action: Action,
+        id: u64,
+        version: u32,
+        t: Nanos,
+        qty: i64,
+        px: &str,
+        oref: u64,
+        vref: u64,
+    ) -> Event {
         self.eid[source as usize] += 1;
         Event {
             source,
@@ -62,7 +73,12 @@ fn breaks(out: &[Outcome]) -> Vec<BreakKind> {
 fn matched(out: &[Outcome]) -> Vec<(u64, Vec<u64>, MatchKind)> {
     out.iter()
         .filter_map(|o| match o {
-            Outcome::Matched { internal, fills, kind, .. } => Some((*internal, fills.clone(), *kind)),
+            Outcome::Matched {
+                internal,
+                fills,
+                kind,
+                ..
+            } => Some((*internal, fills.clone(), *kind)),
             _ => None,
         })
         .collect()
@@ -71,7 +87,10 @@ fn matched(out: &[Outcome]) -> Vec<(u64, Vec<u64>, MatchKind)> {
 #[test]
 fn exact_match() {
     let mut b = B::new();
-    let out = run(&[b.internal(1, S, 1000, "200.125"), b.fill(10, S, 1000, "200.125", 0)]);
+    let out = run(&[
+        b.internal(1, S, 1000, "200.125"),
+        b.fill(10, S, 1000, "200.125", 0),
+    ]);
     assert_eq!(matched(&out), vec![(1, vec![10], MatchKind::Exact)]);
     assert!(breaks(&out).is_empty());
 }
@@ -139,10 +158,16 @@ fn overfill() {
 #[test]
 fn missing_and_unbooked() {
     let mut b = B::new();
-    let out = run(&[b.internal(1, S, 100, "10"), b.fill(10, 100 * S, 100, "10", 0)]);
+    let out = run(&[
+        b.internal(1, S, 100, "10"),
+        b.fill(10, 100 * S, 100, "10", 0),
+    ]);
     let mut k = breaks(&out);
     k.sort();
-    assert_eq!(k, vec![BreakKind::MissingConfirmation, BreakKind::UnbookedFill]);
+    assert_eq!(
+        k,
+        vec![BreakKind::MissingConfirmation, BreakKind::UnbookedFill]
+    );
 }
 
 #[test]
@@ -183,7 +208,13 @@ fn correction_after_match_unmatches_and_rematches() {
     let m = matched(&out);
     assert_eq!(m.len(), 2);
     assert_eq!(m[1].1, vec![11]);
-    assert!(out.iter().any(|o| matches!(o, Outcome::Unmatched { reason: UnmatchReason::InternalAmended, .. })));
+    assert!(out.iter().any(|o| matches!(
+        o,
+        Outcome::Unmatched {
+            reason: UnmatchReason::InternalAmended,
+            ..
+        }
+    )));
     assert_eq!(breaks(&out), vec![BreakKind::UnbookedFill]);
 }
 

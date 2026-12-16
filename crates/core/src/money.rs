@@ -186,7 +186,12 @@ fn fmt_scaled(f: &mut fmt::Formatter<'_>, v: i128, scale: i128, decimals: usize)
 
 impl fmt::Display for Price {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt_scaled(f, self.0 as i128, PRICE_SCALE as i128, PRICE_DECIMALS as usize)
+        fmt_scaled(
+            f,
+            self.0 as i128,
+            PRICE_SCALE as i128,
+            PRICE_DECIMALS as usize,
+        )
     }
 }
 impl fmt::Debug for Price {
@@ -225,16 +230,25 @@ mod tests {
             let p: Price = s.parse().unwrap();
             assert_eq!(p.to_string(), s);
         }
-        assert_eq!("200.125".parse::<Price>().unwrap(), Price::new(200, 125_000));
+        assert_eq!(
+            "200.125".parse::<Price>().unwrap(),
+            Price::new(200, 125_000)
+        );
         assert_eq!("1,000".parse::<Qty>().unwrap(), Qty(1000));
     }
 
     #[test]
     fn rejects_bad_input() {
-        assert_eq!("1.0000001".parse::<Price>(), Err(ParseError::TooManyDecimals));
+        assert_eq!(
+            "1.0000001".parse::<Price>(),
+            Err(ParseError::TooManyDecimals)
+        );
         assert_eq!("1.2x".parse::<Price>(), Err(ParseError::InvalidChar));
         assert_eq!("".parse::<Price>(), Err(ParseError::Empty));
-        assert_eq!("99999999999999999999".parse::<Price>(), Err(ParseError::Overflow));
+        assert_eq!(
+            "99999999999999999999".parse::<Price>(),
+            Err(ParseError::Overflow)
+        );
     }
 
     #[test]

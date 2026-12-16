@@ -59,7 +59,12 @@ pub enum Outcome {
         notional_diff: i128,
     },
     /// A previous match was undone by a correction; its members are open again.
-    Unmatched { match_id: u64, internal: u64, fills: Vec<u64>, reason: UnmatchReason },
+    Unmatched {
+        match_id: u64,
+        internal: u64,
+        fills: Vec<u64>,
+        reason: UnmatchReason,
+    },
     Break {
         break_id: u64,
         kind: BreakKind,

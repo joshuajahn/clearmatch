@@ -7,7 +7,10 @@ use clearmatch_gen::{evaluate, generate, GenConfig};
 use proptest::prelude::*;
 use rand::{Rng, SeedableRng};
 
-const DUR: Durability = Durability { sync_every: 100, snapshot_every: 700 };
+const DUR: Durability = Durability {
+    sync_every: 100,
+    snapshot_every: 700,
+};
 
 fn run_all(cfg: &Config, events: &[Event]) -> (Vec<Output>, Engine) {
     let mut e = Engine::new(cfg.clone());
@@ -20,7 +23,13 @@ fn run_all(cfg: &Config, events: &[Event]) -> (Vec<Output>, Engine) {
 }
 
 fn small(seed: u64, trades: usize) -> GenConfig {
-    GenConfig { seed, trades, symbols: 20, accounts: 5, ..Default::default() }
+    GenConfig {
+        seed,
+        trades,
+        symbols: 20,
+        accounts: 5,
+        ..Default::default()
+    }
 }
 
 #[test]
@@ -60,9 +69,16 @@ fn snapshot_restore_mid_stream_is_transparent() {
 
 #[test]
 fn redelivering_every_event_changes_nothing() {
-    let ds = generate(&GenConfig { dup_rate: 0.0, ..small(13, 3_000) });
+    let ds = generate(&GenConfig {
+        dup_rate: 0.0,
+        ..small(13, 3_000)
+    });
     let (a, _) = run_all(&Config::default(), &ds.events);
-    let doubled: Vec<Event> = ds.events.iter().flat_map(|e| [e.clone(), e.clone()]).collect();
+    let doubled: Vec<Event> = ds
+        .events
+        .iter()
+        .flat_map(|e| [e.clone(), e.clone()])
+        .collect();
     let (b, e) = run_all(&Config::default(), &doubled);
     let strip = |v: &[Output]| v.iter().map(|o| o.outcome.clone()).collect::<Vec<_>>();
     assert_eq!(strip(&a), strip(&b));
@@ -130,7 +146,11 @@ fn clean_workload_fully_matches() {
 
 #[test]
 fn injected_errors_are_detected_and_never_falsely_matched() {
-    let ds = generate(&GenConfig { seed: 23, trades: 30_000, ..Default::default() });
+    let ds = generate(&GenConfig {
+        seed: 23,
+        trades: 30_000,
+        ..Default::default()
+    });
     let (out, _) = run_all(&Config::default(), &ds.events);
     let r = evaluate(&ds.truth, &out);
     assert_eq!(r.false_matches, 0, "{r:#?}");

@@ -278,7 +278,10 @@ impl Engine {
             None => {
                 self.seen.insert((ev.source, ev.event_id), fp);
                 let bucket = ev.event_time.div_euclid(SEEN_BUCKET);
-                self.seen_buckets.entry(bucket).or_default().push((ev.source, ev.event_id));
+                self.seen_buckets
+                    .entry(bucket)
+                    .or_default()
+                    .push((ev.source, ev.event_id));
             }
         }
         if ev.event_time > self.max_time {
@@ -363,7 +366,8 @@ impl Engine {
             let rec = self.internals.get_mut(&id).unwrap();
             rec.status = Status::Cancelled;
             let gc = rec.ev.event_time.saturating_add(self.cfg.retention);
-            self.timers.insert((gc, Timer::GcRecord(Source::Internal, id)));
+            self.timers
+                .insert((gc, Timer::GcRecord(Source::Internal, id)));
         } else {
             self.open_internal(id);
             self.try_match_internal(id, None);
@@ -408,13 +412,9 @@ impl Engine {
                     Status::Cancelled => {}
                 }
                 // Reset venue verification; it will be re-run against the new economics.
-                match self.fills[&id].venue {
-                    Venue::Broken(b) => {
-                        self.reopen(b);
-                    }
-                    _ => {}
+                if let Venue::Broken(b) = venue {
+                    self.reopen(b);
                 }
-                let _ = venue;
                 if old_venue_ref != 0 {
                     self.unlink_print(old_venue_ref, id);
                     self.venue_index.remove(&old_venue_ref);
@@ -429,7 +429,8 @@ impl Engine {
             let rec = self.fills.get_mut(&id).unwrap();
             rec.status = Status::Cancelled;
             let gc = rec.ev.event_time.saturating_add(self.cfg.retention);
-            self.timers.insert((gc, Timer::GcRecord(Source::Broker, id)));
+            self.timers
+                .insert((gc, Timer::GcRecord(Source::Broker, id)));
             // A cancelled fill releases its print, which must again find a confirmation.
             if ev.venue_ref != 0 {
                 self.unlink_print(ev.venue_ref, id);
@@ -441,7 +442,8 @@ impl Engine {
         } else {
             // A late confirmation can resolve a break already declared on the internal it references.
             if ev.order_ref != 0 {
-                if let Some(Status::Broken(b)) = self.internals.get(&ev.order_ref).map(|r| r.status) {
+                if let Some(Status::Broken(b)) = self.internals.get(&ev.order_ref).map(|r| r.status)
+                {
                     let more = self.reopen(b);
                     released_fills.extend(more);
                 }
@@ -506,7 +508,8 @@ impl Engine {
                 }
             }
             let gc = ev.event_time.saturating_add(self.cfg.retention);
-            self.timers.insert((gc, Timer::GcRecord(Source::Exchange, id)));
+            self.timers
+                .insert((gc, Timer::GcRecord(Source::Exchange, id)));
             return;
         }
         let dl = self.deadline_for(ev.event_time);
@@ -557,7 +560,11 @@ impl Engine {
         if oref != 0 {
             self.claims.entry(oref).or_default().insert(id);
         } else {
-            self.books.entry(key).or_default().free_fills.insert((t, id));
+            self.books
+                .entry(key)
+                .or_default()
+                .free_fills
+                .insert((t, id));
         }
         self.timers.insert((dl, Timer::FillDeadline(id)));
     }
@@ -586,7 +593,11 @@ impl Engine {
     fn claimed_fills(&self, internal: u64, key: Key) -> Vec<u64> {
         match self.claims.get(&internal) {
             None => vec![],
-            Some(set) => set.iter().copied().filter(|f| self.fills[f].ev.key() == key).collect(),
+            Some(set) => set
+                .iter()
+                .copied()
+                .filter(|f| self.fills[f].ev.key() == key)
+                .collect(),
         }
     }
 
@@ -597,9 +608,13 @@ impl Engine {
     /// Up to `max_candidates` open free fills in the key and time window, nearest in time
     /// first (ties by id). Walks outward from `t`, so cost is independent of book depth.
     fn candidates(&self, key: Key, t: Nanos, max_qty: i64) -> Vec<u64> {
-        let Some(book) = self.books.get(&key) else { return vec![] };
+        let Some(book) = self.books.get(&key) else {
+            return vec![];
+        };
         let w = self.cfg.match_window;
-        nearest(&book.free_fills, t, w, self.cfg.max_candidates, |f| self.fills[&f].ev.qty.raw() <= max_qty)
+        nearest(&book.free_fills, t, w, self.cfg.max_candidates, |f| {
+            self.fills[&f].ev.qty.raw() <= max_qty
+        })
     }
 
     /// Find a set of fills (from `cands`, plus `fixed` if given) whose quantities sum to
@@ -607,7 +622,14 @@ impl Engine {
     /// two solutions of that size is `Ambiguous`. The DFS is capped at
     /// `Config::search_budget` nodes, which keeps worst-case latency bounded on dense
     /// books; exhausting it is reported as `Exhausted` and nothing is matched.
-    fn subset_search(&mut self, cands: &[u64], fixed: Option<u64>, need: i64, target: i128, tol: i128) -> Search {
+    fn subset_search(
+        &mut self,
+        cands: &[u64],
+        fixed: Option<u64>,
+        need: i64,
+        target: i128,
+        tol: i128,
+    ) -> Search {
         self.stats.subset_searches += 1;
         let (mut need, mut target, mut base) = (need, target, 0usize);
         if let Some(f) = fixed {
@@ -619,7 +641,11 @@ impl Engine {
                 return Search::None;
             }
             if need == 0 {
-                return if target.abs() <= tol { Search::Unique(vec![f]) } else { Search::None };
+                return if target.abs() <= tol {
+                    Search::Unique(vec![f])
+                } else {
+                    Search::None
+                };
             }
         }
         if need <= 0 || cands.is_empty() {
@@ -640,7 +666,15 @@ impl Engine {
         for k in 1..=max_k {
             let mut found: Vec<Vec<usize>> = Vec::new();
             let mut stack = Vec::with_capacity(k);
-            let mut ctx = Dfs { items: &items, k, target, tol, budget: &mut budget, stack: &mut stack, found: &mut found };
+            let mut ctx = Dfs {
+                items: &items,
+                k,
+                target,
+                tol,
+                budget: &mut budget,
+                stack: &mut stack,
+                found: &mut found,
+            };
             ctx.run(0, need, 0);
             let ids = |v: &Vec<usize>| {
                 let mut r: Vec<u64> = fixed.into_iter().collect();
@@ -667,16 +701,26 @@ impl Engine {
     /// Try to complete internal `id`. With `fixed`, only allocations that include that
     /// (newly available) fill are searched: any allocation without it was already tried.
     fn try_match_internal(&mut self, id: u64, fixed: Option<u64>) -> bool {
-        let Some(rec) = self.internals.get(&id) else { return false };
+        let Some(rec) = self.internals.get(&id) else {
+            return false;
+        };
         if rec.status != Status::Open {
             return false;
         }
         // An ambiguous booking gets a full search: the new fill may break the tie.
         let fixed = if rec.ambiguous { None } else { fixed };
-        let (key, t, qty, notional) = (rec.ev.key(), rec.ev.event_time, rec.ev.qty, rec.ev.notional());
+        let (key, t, qty, notional) = (
+            rec.ev.key(),
+            rec.ev.event_time,
+            rec.ev.qty,
+            rec.ev.notional(),
+        );
         let claimed = self.claimed_fills(id, key);
         let cq: i64 = claimed.iter().map(|f| self.fills[f].ev.qty.raw()).sum();
-        let cn: i128 = claimed.iter().map(|f| self.fills[f].ev.notional().raw()).sum();
+        let cn: i128 = claimed
+            .iter()
+            .map(|f| self.fills[f].ev.notional().raw())
+            .sum();
         let need = qty.raw() - cq;
         let tol = self.tol(qty);
         if need < 0 {
@@ -695,7 +739,11 @@ impl Engine {
         let cands = self.candidates(key, t, need);
         match self.subset_search(&cands, fixed, need, notional.raw(), tol) {
             Search::Unique(s) => {
-                let kind = if s.len() == 1 { MatchKind::Exact } else { MatchKind::Split };
+                let kind = if s.len() == 1 {
+                    MatchKind::Exact
+                } else {
+                    MatchKind::Split
+                };
                 self.do_match(id, s, kind);
                 true
             }
@@ -714,7 +762,9 @@ impl Engine {
     /// A fill became available: offer it to the internal it references, or to open
     /// internals in its key/window (oldest first).
     fn retry_fill(&mut self, fid: u64) {
-        let Some(rec) = self.fills.get(&fid) else { return };
+        let Some(rec) = self.fills.get(&fid) else {
+            return;
+        };
         if rec.status != Status::Open {
             return;
         }
@@ -723,14 +773,20 @@ impl Engine {
             self.try_match_internal(oref, None);
             return;
         }
-        let Some(book) = self.books.get(&key) else { return };
+        let Some(book) = self.books.get(&key) else {
+            return;
+        };
         let lo = t.saturating_sub(self.cfg.match_window);
         let hi = t.saturating_add(self.cfg.match_window);
         let fq = rec.ev.qty;
         let _ = (lo, hi);
-        let ids = nearest(&book.internals, t, self.cfg.match_window, self.cfg.max_internal_tries, |i| {
-            self.internals[&i].ev.qty >= fq
-        });
+        let ids = nearest(
+            &book.internals,
+            t,
+            self.cfg.match_window,
+            self.cfg.max_internal_tries,
+            |i| self.internals[&i].ev.qty >= fq,
+        );
         for i in ids {
             if self.fills[&fid].status != Status::Open {
                 break;
@@ -757,7 +813,14 @@ impl Engine {
         }
         let gc_at = max_t.saturating_add(self.cfg.retention);
         self.timers.insert((gc_at, Timer::GcMatch(mid)));
-        self.matches.insert(mid, MatchRec { internal, fills: fills.clone(), gc_at });
+        self.matches.insert(
+            mid,
+            MatchRec {
+                internal,
+                fills: fills.clone(),
+                gc_at,
+            },
+        );
         self.stats.matches += 1;
         self.emit(Outcome::Matched {
             match_id: mid,
@@ -781,10 +844,16 @@ impl Engine {
 
     /// Re-run a full search for ambiguous bookings near `t` after the free-fill pool changed.
     fn retry_ambiguous_near(&mut self, key: Key, t: Nanos) {
-        let Some(book) = self.books.get(&key) else { return };
-        let ids = nearest(&book.internals, t, self.cfg.match_window, self.cfg.max_internal_tries, |i| {
-            self.internals[&i].ambiguous
-        });
+        let Some(book) = self.books.get(&key) else {
+            return;
+        };
+        let ids = nearest(
+            &book.internals,
+            t,
+            self.cfg.match_window,
+            self.cfg.max_internal_tries,
+            |i| self.internals[&i].ambiguous,
+        );
         for i in ids {
             self.try_match_internal(i, None);
         }
@@ -794,7 +863,12 @@ impl Engine {
     fn unmatch(&mut self, mid: u64, reason: UnmatchReason) -> Vec<u64> {
         let m = self.matches.remove(&mid).expect("unknown match");
         self.stats.unmatches += 1;
-        self.emit(Outcome::Unmatched { match_id: mid, internal: m.internal, fills: m.fills.clone(), reason });
+        self.emit(Outcome::Unmatched {
+            match_id: mid,
+            internal: m.internal,
+            fills: m.fills.clone(),
+            reason,
+        });
         self.open_internal(m.internal);
         for &f in &m.fills {
             self.open_fill(f);
@@ -804,7 +878,9 @@ impl Engine {
 
     /// Invalidate a break; members it closed become open again. Returns reopened fills.
     fn reopen(&mut self, bid: u64) -> Vec<u64> {
-        let Some(b) = self.breaks.remove(&bid) else { return vec![] };
+        let Some(b) = self.breaks.remove(&bid) else {
+            return vec![];
+        };
         self.stats.reopened += 1;
         self.emit(Outcome::Reopened { break_id: bid });
         if let Some(i) = b.internal {
@@ -873,7 +949,9 @@ impl Engine {
     /// Detach `fid` from print `pid`. If the print's deadline already passed while it was
     /// linked, re-arm it so a missing confirmation is still reported.
     fn unlink_print(&mut self, pid: u64, fid: u64) {
-        let Some(p) = self.prints.get(&pid) else { return };
+        let Some(p) = self.prints.get(&pid) else {
+            return;
+        };
         if p.linked_fill != fid {
             return;
         }
@@ -888,7 +966,9 @@ impl Engine {
     }
 
     fn link(&mut self, fid: u64, pid: u64) {
-        let Some(f) = self.fills.get_mut(&fid) else { return };
+        let Some(f) = self.fills.get_mut(&fid) else {
+            return;
+        };
         if f.status == Status::Cancelled || f.venue != Venue::Pending {
             return;
         }
@@ -918,8 +998,7 @@ impl Engine {
     }
 
     fn fire_timers(&mut self, include_gc: bool) {
-        loop {
-            let Some(&(dl, timer)) = self.timers.first() else { break };
+        while let Some(&(dl, timer)) = self.timers.first() {
             if dl >= self.watermark && self.watermark != Nanos::MAX {
                 break;
             }
@@ -937,7 +1016,15 @@ impl Engine {
         }
     }
 
-    fn new_break(&mut self, rec: BreakRec, kind: BreakKind, key: Option<Key>, eq: i64, aq: i64, nd: i128) -> u64 {
+    fn new_break(
+        &mut self,
+        rec: BreakRec,
+        kind: BreakKind,
+        key: Option<Key>,
+        eq: i64,
+        aq: i64,
+        nd: i128,
+    ) -> u64 {
         let bid = self.next_break_id;
         self.next_break_id += 1;
         self.stats.breaks += 1;
@@ -992,17 +1079,27 @@ impl Engine {
     }
 
     fn expire_internal(&mut self, id: u64, dl: Nanos) {
-        let Some(rec) = self.internals.get(&id) else { return };
+        let Some(rec) = self.internals.get(&id) else {
+            return;
+        };
         if rec.status != Status::Open || rec.deadline != dl {
             return;
         }
-        let (key, t, qty, notional, ambiguous) =
-            (rec.ev.key(), rec.ev.event_time, rec.ev.qty, rec.ev.notional(), rec.ambiguous);
+        let (key, t, qty, notional, ambiguous) = (
+            rec.ev.key(),
+            rec.ev.event_time,
+            rec.ev.qty,
+            rec.ev.notional(),
+            rec.ambiguous,
+        );
         let claimed = self.claimed_fills(id, key);
         self.unindex_internal(id);
         let (kind, fills, aq, nd) = if !claimed.is_empty() {
             let cq: i64 = claimed.iter().map(|f| self.fills[f].ev.qty.raw()).sum();
-            let cn: i128 = claimed.iter().map(|f| self.fills[f].ev.notional().raw()).sum();
+            let cn: i128 = claimed
+                .iter()
+                .map(|f| self.fills[f].ev.notional().raw())
+                .sum();
             let kind = if cq < qty.raw() {
                 BreakKind::QtyMismatch
             } else if cq > qty.raw() {
@@ -1020,15 +1117,34 @@ impl Engine {
             let contested = self.books.get(&key).is_some_and(|b| {
                 let lo = t.saturating_sub(2 * self.cfg.match_window);
                 let hi = t.saturating_add(2 * self.cfg.match_window);
-                b.internals.range((lo, 0)..=(hi, u64::MAX)).any(|&(_, i)| i != id)
+                b.internals
+                    .range((lo, 0)..=(hi, u64::MAX))
+                    .any(|&(_, i)| i != id)
             });
-            let cands = if contested { vec![] } else { self.candidates(key, t, i64::MAX) };
-            let same_qty: Vec<u64> = cands.iter().copied().filter(|f| self.fills[f].ev.qty == qty).collect();
+            let cands = if contested {
+                vec![]
+            } else {
+                self.candidates(key, t, i64::MAX)
+            };
+            let same_qty: Vec<u64> = cands
+                .iter()
+                .copied()
+                .filter(|f| self.fills[f].ev.qty == qty)
+                .collect();
             if let Some(&f) = same_qty.first() {
                 let n = self.fills[&f].ev.notional().raw();
-                (BreakKind::PriceMismatch, vec![f], qty.raw(), n - notional.raw())
+                (
+                    BreakKind::PriceMismatch,
+                    vec![f],
+                    qty.raw(),
+                    n - notional.raw(),
+                )
             } else {
-                let le: Vec<u64> = cands.iter().copied().filter(|f| self.fills[f].ev.qty <= qty).collect();
+                let le: Vec<u64> = cands
+                    .iter()
+                    .copied()
+                    .filter(|f| self.fills[f].ev.qty <= qty)
+                    .collect();
                 match self.subset_search(&le, None, qty.raw(), notional.raw(), i128::MAX / 4) {
                     Search::Unique(s) | Search::Ambiguous(s) => {
                         let n: i128 = s.iter().map(|f| self.fills[f].ev.notional().raw()).sum();
@@ -1039,7 +1155,8 @@ impl Engine {
                         // booking: most plausibly a partial confirmation.
                         let total: i64 = le.iter().map(|f| self.fills[f].ev.qty.raw()).sum();
                         if !le.is_empty() && total < qty.raw() {
-                            let n: i128 = le.iter().map(|f| self.fills[f].ev.notional().raw()).sum();
+                            let n: i128 =
+                                le.iter().map(|f| self.fills[f].ev.notional().raw()).sum();
                             (BreakKind::QtyMismatch, le, total, n - notional.raw())
                         } else {
                             (BreakKind::MissingConfirmation, vec![], 0, 0)
@@ -1051,17 +1168,29 @@ impl Engine {
         for &f in &fills {
             self.unindex_fill(f);
         }
-        let rec = BreakRec { internal: Some(id), fills, venue_fills: vec![], print: None };
+        let rec = BreakRec {
+            internal: Some(id),
+            fills,
+            venue_fills: vec![],
+            print: None,
+        };
         self.new_break(rec, kind, Some(key), qty.raw(), aq, nd);
         let _ = (t, dl);
     }
 
     fn expire_fill(&mut self, id: u64, dl: Nanos) {
-        let Some(rec) = self.fills.get(&id) else { return };
+        let Some(rec) = self.fills.get(&id) else {
+            return;
+        };
         if rec.status != Status::Open || rec.deadline != dl {
             return;
         }
-        let (key, t, qty, oref) = (rec.ev.key(), rec.ev.event_time, rec.ev.qty, rec.ev.order_ref);
+        let (key, t, qty, oref) = (
+            rec.ev.key(),
+            rec.ev.event_time,
+            rec.ev.qty,
+            rec.ev.order_ref,
+        );
         if oref != 0 {
             // Defer to the referenced internal's deadline if it is still open in the same key.
             if let Some(i) = self.internals.get(&oref) {
@@ -1095,12 +1224,19 @@ impl Engine {
             }
         }
         self.unindex_fill(id);
-        let rec = BreakRec { internal: None, fills: vec![id], venue_fills: vec![], print: None };
+        let rec = BreakRec {
+            internal: None,
+            fills: vec![id],
+            venue_fills: vec![],
+            print: None,
+        };
         self.new_break(rec, BreakKind::UnbookedFill, Some(key), 0, qty.raw(), 0);
     }
 
     fn expire_venue(&mut self, id: u64, dl: Nanos) {
-        let Some(rec) = self.fills.get(&id) else { return };
+        let Some(rec) = self.fills.get(&id) else {
+            return;
+        };
         if rec.venue_deadline != dl || rec.status == Status::Cancelled {
             return;
         }
@@ -1109,19 +1245,33 @@ impl Engine {
             Venue::Linked(p) if self.prints.contains_key(&p) => {
                 let pe = &self.prints[&p].ev;
                 let fe = &rec.ev;
-                if pe.qty == fe.qty && pe.price == fe.price && pe.symbol == fe.symbol && pe.side == fe.side {
+                if pe.qty == fe.qty
+                    && pe.price == fe.price
+                    && pe.symbol == fe.symbol
+                    && pe.side == fe.side
+                {
                     self.fills.get_mut(&id).unwrap().venue = Venue::Verified;
                     self.stats.venue_verified += 1;
                 } else {
                     let (eq, aq) = (fe.qty.raw(), pe.qty.raw());
                     let nd = pe.notional().raw() - fe.notional().raw();
-                    let br = BreakRec { internal: None, fills: vec![], venue_fills: vec![id], print: Some(p) };
+                    let br = BreakRec {
+                        internal: None,
+                        fills: vec![],
+                        venue_fills: vec![id],
+                        print: Some(p),
+                    };
                     self.new_break(br, BreakKind::VenueMismatch, Some(key), eq, aq, nd);
                 }
             }
             Venue::Pending | Venue::Linked(_) => {
                 let q = rec.ev.qty.raw();
-                let br = BreakRec { internal: None, fills: vec![], venue_fills: vec![id], print: None };
+                let br = BreakRec {
+                    internal: None,
+                    fills: vec![],
+                    venue_fills: vec![id],
+                    print: None,
+                };
                 self.new_break(br, BreakKind::UnverifiedFill, Some(key), q, 0, 0);
             }
             Venue::Verified | Venue::Broken(_) => {}
@@ -1129,17 +1279,25 @@ impl Engine {
     }
 
     fn expire_print(&mut self, id: u64, dl: Nanos) {
-        let Some(rec) = self.prints.get(&id) else { return };
+        let Some(rec) = self.prints.get(&id) else {
+            return;
+        };
         if rec.status != Status::Open || rec.deadline != dl {
             return;
         }
         let gc = rec.ev.event_time.saturating_add(self.cfg.retention);
         if rec.linked_fill == 0 {
             let (key, q) = (rec.ev.key(), rec.ev.qty.raw());
-            let br = BreakRec { internal: None, fills: vec![], venue_fills: vec![], print: Some(id) };
+            let br = BreakRec {
+                internal: None,
+                fills: vec![],
+                venue_fills: vec![],
+                print: Some(id),
+            };
             self.new_break(br, BreakKind::MissingBrokerConfirm, Some(key), 0, q, 0);
         }
-        self.timers.insert((gc.max(dl), Timer::GcRecord(Source::Exchange, id)));
+        self.timers
+            .insert((gc.max(dl), Timer::GcRecord(Source::Exchange, id)));
     }
 
     // ------------------------------------------------------------------- gc
@@ -1156,8 +1314,13 @@ impl Engine {
     /// GC of a decided group is all-or-nothing, and is postponed (re-armed) while any
     /// member still has a pending deadline.
     fn gc_match(&mut self, mid: u64) {
-        let Some(m) = self.matches.get(&mid) else { return };
-        let mut at = self.internals.get(&m.internal).map_or(Nanos::MIN, |r| self.quiescent_at(r));
+        let Some(m) = self.matches.get(&mid) else {
+            return;
+        };
+        let mut at = self
+            .internals
+            .get(&m.internal)
+            .map_or(Nanos::MIN, |r| self.quiescent_at(r));
         for f in &m.fills {
             if let Some(r) = self.fills.get(f) {
                 at = at.max(self.quiescent_at(r));
@@ -1176,11 +1339,22 @@ impl Engine {
     }
 
     fn gc_break(&mut self, bid: u64) {
-        let Some(b) = self.breaks.get(&bid) else { return };
+        let Some(b) = self.breaks.get(&bid) else {
+            return;
+        };
         let st = Status::Broken(bid);
-        let internal = b.internal.filter(|i| self.internals.get(i).is_some_and(|r| r.status == st));
-        let fills: Vec<u64> = b.fills.iter().copied().filter(|f| self.fills.get(f).is_some_and(|r| r.status == st)).collect();
-        let print = b.print.filter(|p| self.prints.get(p).is_some_and(|r| r.status == st));
+        let internal = b
+            .internal
+            .filter(|i| self.internals.get(i).is_some_and(|r| r.status == st));
+        let fills: Vec<u64> = b
+            .fills
+            .iter()
+            .copied()
+            .filter(|f| self.fills.get(f).is_some_and(|r| r.status == st))
+            .collect();
+        let print = b
+            .print
+            .filter(|p| self.prints.get(p).is_some_and(|r| r.status == st));
         let mut at = Nanos::MIN;
         if let Some(i) = internal {
             at = at.max(self.quiescent_at(&self.internals[&i]));
@@ -1270,7 +1444,11 @@ impl Engine {
 
     fn emit(&mut self, outcome: Outcome) {
         self.out_seq += 1;
-        self.cur.push(Output { seq: self.out_seq, input_seq: self.input_seq, outcome });
+        self.cur.push(Output {
+            seq: self.out_seq,
+            input_seq: self.input_seq,
+            outcome,
+        });
     }
 
     // ------------------------------------------------------------ snapshots
@@ -1287,7 +1465,13 @@ impl Engine {
 
 /// Ids from a `(time, id)` set within `t ± window` satisfying `keep`, nearest to `t`
 /// first (ties: earlier time, then lower id), at most `limit` of them.
-fn nearest(set: &BTreeSet<(Nanos, u64)>, t: Nanos, window: Nanos, limit: usize, mut keep: impl FnMut(u64) -> bool) -> Vec<u64> {
+fn nearest(
+    set: &BTreeSet<(Nanos, u64)>,
+    t: Nanos,
+    window: Nanos,
+    limit: usize,
+    mut keep: impl FnMut(u64) -> bool,
+) -> Vec<u64> {
     let lo = t.saturating_sub(window);
     let hi = t.saturating_add(window);
     let mut left = set.range((lo, 0)..(t, 0)).rev().peekable();
@@ -1300,7 +1484,11 @@ fn nearest(set: &BTreeSet<(Nanos, u64)>, t: Nanos, window: Nanos, limit: usize, 
             (None, Some(_)) => false,
             (Some(&&(lt, _)), Some(&&(rt, _))) => (t - lt) <= (rt - t),
         };
-        let &(_, id) = if pick_left { left.next().unwrap() } else { right.next().unwrap() };
+        let &(_, id) = if pick_left {
+            left.next().unwrap()
+        } else {
+            right.next().unwrap()
+        };
         if keep(id) {
             out.push(id);
         }

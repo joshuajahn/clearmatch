@@ -92,7 +92,11 @@ pub struct Event {
 
 impl Event {
     pub fn key(&self) -> Key {
-        Key { symbol: self.symbol, account: self.account, side: self.side }
+        Key {
+            symbol: self.symbol,
+            account: self.account,
+            side: self.side,
+        }
     }
     pub fn notional(&self) -> Notional {
         Notional::of(self.price, self.qty)
