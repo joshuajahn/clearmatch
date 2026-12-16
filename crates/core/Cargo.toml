@@ -1,0 +1,19 @@
+[package]
+name = "clearmatch-core"
+description = "Deterministic trade reconciliation engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde.workspace = true
+bincode.workspace = true
+rustc-hash.workspace = true
+blake3.workspace = true
+crc32fast.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+clearmatch-gen = { path = "../gen" }
+rand.workspace = true
+rand_chacha.workspace = true
