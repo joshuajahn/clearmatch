@@ -1,0 +1,5 @@
+symbols=200 accounts=50           20000     100.0%        0        2     576667
+symbols=100 accounts=25            5000     100.0%        0        2     518682
+symbols=50 accounts=10             1000      93.7%        0        0     155184
+symbols=20 accounts=5               200      15.7%        0        0      51036
+symbols=5 accounts=2                 20       2.2%        0        0      49366

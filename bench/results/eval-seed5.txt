@@ -1,0 +1,25 @@
+events: 717692  outputs: 105787  duplicates dropped: 14070
+internal trades evaluated : 100000
+  expected to match       : 97503
+    matched               : 97503
+    false breaks          : 0
+  expected breaks         : 2497
+    detected              : 2497 (recall 1.0000)
+    right break kind      : 2356
+    FALSE MATCHES         : 0
+  undecided               : 0
+  ambiguous (escalated)   : 0
+break precision           : 1.0000
+cancelled bookings        : 496 ok, 0 wrong
+unbooked fills            : 511/511 detected
+venue issues              : 2642/2642 detected, 0 false
+matches by kind           : {"ByRef": 58228, "Exact": 7672, "Split": 31603}
+breaks by kind            : {"MissingBrokerConfirm": 2278, "MissingConfirmation": 637, "PriceMismatch": 947, "QtyMismatch": 913, "UnbookedFill": 867, "UnverifiedFill": 904, "VenueMismatch": 1738}
+injected -> verdict       :
+    MissingConfirmation -> Broken(MissingConfirmation) 502
+    MissingConfirmation -> Broken(PriceMismatch)  1
+    MissingConfirmation -> Broken(QtyMismatch)    5
+    PriceBreak -> Broken(MissingConfirmation)     74
+    PriceBreak -> Broken(PriceMismatch)           946
+    QtyBreak -> Broken(MissingConfirmation)       61
+    QtyBreak -> Broken(QtyMismatch)               908

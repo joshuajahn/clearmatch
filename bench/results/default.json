@@ -1,0 +1,25 @@
+{
+  "events": 1433145,
+  "trades": 200000,
+  "seed": 42,
+  "clean": false,
+  "reps": 5,
+  "throughput_best_eps": 548859.5505698511,
+  "throughput_median_eps": 530865.6095354223,
+  "latency_ns": {
+    "p50": 977,
+    "p90": 2547,
+    "p99": 23247,
+    "p999": 101055,
+    "max": 19316735,
+    "mean": 1923.8070279001831
+  },
+  "durable": {
+    "sync_every": 1000,
+    "snapshot_every": 250000,
+    "throughput_eps": 231629.85724496958,
+    "snapshot_bytes": 64536390
+  },
+  "output_digest": "29542db3e608208d52ee559e62d6cec7f705fa8afb4fadb5bc8110b7befb60d5",
+  "machine": "Intel(R) Xeon(R) Processor @ 2.10GHz; 4 logical cores; linux"
+}

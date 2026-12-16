@@ -1,0 +1,5 @@
+events             : 358272
+process aborts     : 8
+reference outputs  : 52771 digest e77a6c89e97815197cf063a9ecfacd82892cd84ef8a6df186e9c0ea4ebafb40a
+recovered outputs  : 52771 digest e77a6c89e97815197cf063a9ecfacd82892cd84ef8a6df186e9c0ea4ebafb40a
+OK: identical output log, no duplicated or lost outcomes
