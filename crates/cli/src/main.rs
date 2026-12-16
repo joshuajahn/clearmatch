@@ -4,7 +4,7 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use clearmatch_core::digest::{digest_of, Digest};
 use clearmatch_core::log::{LogReader, LogWriter};
-use clearmatch_core::pipeline::{read_outputs, Pipeline};
+use clearmatch_core::pipeline::{read_outputs, Durability, Pipeline};
 use clearmatch_core::{Config, Engine, Event, Outcome, Output};
 use clearmatch_gen::{evaluate, generate, GenConfig, Report};
 use hdrhistogram::Histogram;
@@ -30,15 +30,63 @@ struct GenArgs {
     /// Generate a clean workload with no injected errors or duplicates.
     #[arg(long)]
     clean: bool,
+    /// Distinct symbols (fewer = more records competing within a key).
+    #[arg(long)]
+    symbols: Option<usize>,
+    /// Distinct accounts.
+    #[arg(long)]
+    accounts: Option<u32>,
+    /// Probability the broker echoes our order id (0 = pure economic matching).
+    #[arg(long)]
+    ref_rate: Option<f64>,
+    /// Internal trades per second of event time.
+    #[arg(long)]
+    rate: Option<f64>,
+    /// Engine: free fills considered per split search.
+    #[arg(long)]
+    max_candidates: Option<usize>,
+    /// Engine: open bookings a new fill is offered to.
+    #[arg(long)]
+    max_tries: Option<usize>,
+    /// Engine: DFS node budget per split search.
+    #[arg(long)]
+    budget: Option<u32>,
 }
 
 impl GenArgs {
     fn config(&self) -> GenConfig {
-        if self.clean {
+        let mut c = if self.clean {
             GenConfig::clean(self.seed, self.trades)
         } else {
             GenConfig { seed: self.seed, trades: self.trades, ..Default::default() }
+        };
+        if let Some(v) = self.symbols {
+            c.symbols = v;
         }
+        if let Some(v) = self.accounts {
+            c.accounts = v;
+        }
+        if let Some(v) = self.ref_rate {
+            c.ref_rate = v;
+        }
+        if let Some(v) = self.rate {
+            c.rate_per_sec = v;
+        }
+        c
+    }
+
+    fn engine(&self) -> Config {
+        let mut c = Config::default();
+        if let Some(v) = self.max_candidates {
+            c.max_candidates = v;
+        }
+        if let Some(v) = self.max_tries {
+            c.max_internal_tries = v;
+        }
+        if let Some(v) = self.budget {
+            c.search_budget = v;
+        }
+        c
     }
 }
 
@@ -57,8 +105,10 @@ enum Cmd {
         input: PathBuf,
         #[arg(long, default_value = "data/pipeline")]
         dir: PathBuf,
-        #[arg(long, default_value_t = 10_000)]
-        checkpoint_every: u64,
+        #[arg(long, default_value_t = 1_000)]
+        sync_every: u64,
+        #[arg(long, default_value_t = 250_000)]
+        snapshot_every: u64,
         /// Abort the process (no cleanup) after ingesting this many events. For crash testing.
         #[arg(long)]
         crash_after: Option<u64>,
@@ -91,8 +141,10 @@ enum Cmd {
         /// Also benchmark the durable pipeline (WAL + output log + checkpoints).
         #[arg(long)]
         durable: bool,
-        #[arg(long, default_value_t = 10_000)]
-        checkpoint_every: u64,
+        #[arg(long, default_value_t = 1_000)]
+        sync_every: u64,
+        #[arg(long, default_value_t = 250_000)]
+        snapshot_every: u64,
         /// Write results as JSON.
         #[arg(long)]
         json: Option<PathBuf>,
@@ -113,12 +165,14 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.cmd {
         Cmd::Gen { g, out } => cmd_gen(&g, &out),
-        Cmd::Run { input, dir, checkpoint_every, crash_after, print } => {
-            cmd_run(&input, &dir, checkpoint_every, crash_after, print)
+        Cmd::Run { input, dir, sync_every, snapshot_every, crash_after, print } => {
+            cmd_run(&input, &dir, Durability { sync_every, snapshot_every }, crash_after, print)
         }
         Cmd::Show { log, limit, breaks } => cmd_show(&log, limit, breaks),
         Cmd::Eval { g } => cmd_eval(&g),
-        Cmd::Bench { g, reps, durable, checkpoint_every, json } => cmd_bench(&g, reps, durable, checkpoint_every, json),
+        Cmd::Bench { g, reps, durable, sync_every, snapshot_every, json } => {
+            cmd_bench(&g, reps, durable, Durability { sync_every, snapshot_every }, json)
+        }
         Cmd::CrashTest { g, crashes, dir } => cmd_crash_test(&g, crashes, &dir),
     }
 }
@@ -138,8 +192,8 @@ fn cmd_gen(g: &GenArgs, out: &PathBuf) -> Result<()> {
     Ok(())
 }
 
-fn cmd_run(input: &PathBuf, dir: &PathBuf, every: u64, crash_after: Option<u64>, print: bool) -> Result<()> {
-    let (mut p, rec) = Pipeline::open(dir, Config::default(), every)?;
+fn cmd_run(input: &PathBuf, dir: &PathBuf, dur: Durability, crash_after: Option<u64>, print: bool) -> Result<()> {
+    let (mut p, rec) = Pipeline::open(dir, Config::default(), dur)?;
     let start_at = rec.snapshot_input_records + rec.replayed_events;
     if start_at > 0 {
         eprintln!(
@@ -197,8 +251,8 @@ fn cmd_show(log: &PathBuf, limit: usize, breaks: bool) -> Result<()> {
     Ok(())
 }
 
-fn run_engine(events: &[Event]) -> (Vec<Output>, Engine) {
-    let mut e = Engine::new(Config::default());
+fn run_engine(cfg: &Config, events: &[Event]) -> (Vec<Output>, Engine) {
+    let mut e = Engine::new(cfg.clone());
     let mut out = Vec::with_capacity(events.len());
     for ev in events {
         e.process(ev, &mut out);
@@ -232,7 +286,7 @@ fn print_report(r: &Report) {
 
 fn cmd_eval(g: &GenArgs) -> Result<()> {
     let ds = generate(&g.config());
-    let (out, e) = run_engine(&ds.events);
+    let (out, e) = run_engine(&g.engine(), &ds.events);
     println!("events: {}  outputs: {}  duplicates dropped: {}", ds.events.len(), out.len(), e.stats().duplicates);
     print_report(&evaluate(&ds.truth, &out));
     Ok(())
@@ -265,7 +319,8 @@ struct Percentiles {
 
 #[derive(Serialize)]
 struct DurableResult {
-    checkpoint_every: u64,
+    sync_every: u64,
+    snapshot_every: u64,
     throughput_eps: f64,
     snapshot_bytes: u64,
 }
@@ -278,19 +333,20 @@ fn machine() -> String {
     format!("{cpu}; {} logical cores; {}", std::thread::available_parallelism().map(|n| n.get()).unwrap_or(0), std::env::consts::OS)
 }
 
-fn cmd_bench(g: &GenArgs, reps: usize, durable: bool, every: u64, json: Option<PathBuf>) -> Result<()> {
+fn cmd_bench(g: &GenArgs, reps: usize, durable: bool, dur: Durability, json: Option<PathBuf>) -> Result<()> {
     let ds = generate(&g.config());
     let n = ds.events.len();
     eprintln!("generated {n} events from {} trades", g.trades);
 
     // Warm-up + digest.
-    let (out, _) = run_engine(&ds.events);
+    let ecfg = g.engine();
+    let (out, _) = run_engine(&ecfg, &ds.events);
     let digest = digest_of(&out);
 
     // Throughput: no per-event timing overhead.
     let mut tps = Vec::new();
     for _ in 0..reps {
-        let mut e = Engine::new(Config::default());
+        let mut e = Engine::new(ecfg.clone());
         let mut buf = Vec::with_capacity(64);
         let mut d = Digest::default();
         let t0 = Instant::now();
@@ -309,7 +365,7 @@ fn cmd_bench(g: &GenArgs, reps: usize, durable: bool, every: u64, json: Option<P
 
     // Latency: time each process() call (includes any timer expiries it triggers).
     let mut h = Histogram::<u64>::new_with_bounds(1, 10_000_000_000, 3)?;
-    let mut e = Engine::new(Config::default());
+    let mut e = Engine::new(ecfg.clone());
     let mut buf = Vec::with_capacity(64);
     for ev in &ds.events {
         let t0 = Instant::now();
@@ -318,6 +374,7 @@ fn cmd_bench(g: &GenArgs, reps: usize, durable: bool, every: u64, json: Option<P
         h.record(ns.max(1))?;
         buf.clear();
     }
+    eprintln!("engine stats: {:?}; live records at end: {}", e.stats(), e.live_records());
     let lat = Percentiles {
         p50: h.value_at_quantile(0.50),
         p90: h.value_at_quantile(0.90),
@@ -330,7 +387,7 @@ fn cmd_bench(g: &GenArgs, reps: usize, durable: bool, every: u64, json: Option<P
     let durable_res = if durable {
         let dir = std::env::temp_dir().join(format!("clearmatch-bench-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let (mut p, _) = Pipeline::open(&dir, Config::default(), every)?;
+        let (mut p, _) = Pipeline::open(&dir, ecfg.clone(), dur)?;
         let t0 = Instant::now();
         for ev in &ds.events {
             p.ingest(ev)?;
@@ -341,7 +398,7 @@ fn cmd_bench(g: &GenArgs, reps: usize, durable: bool, every: u64, json: Option<P
         let outs = read_outputs(&dir.join("output.cmlog"))?;
         anyhow::ensure!(digest_of(&outs) == digest, "durable pipeline output differs from in-memory run");
         let _ = std::fs::remove_dir_all(&dir);
-        Some(DurableResult { checkpoint_every: every, throughput_eps: n as f64 / dt, snapshot_bytes: snap })
+        Some(DurableResult { sync_every: dur.sync_every, snapshot_every: dur.snapshot_every, throughput_eps: n as f64 / dt, snapshot_bytes: snap })
     } else {
         None
     };
@@ -367,9 +424,10 @@ fn cmd_bench(g: &GenArgs, reps: usize, durable: bool, every: u64, json: Option<P
     );
     if let Some(d) = &r.durable {
         println!(
-            "durable pipeline : {:.0} ev/s (fsync + snapshot every {} events, snapshot {} KiB)",
+            "durable pipeline : {:.0} ev/s (fsync every {} events, snapshot every {}, last snapshot {} KiB)",
             d.throughput_eps,
-            d.checkpoint_every,
+            d.sync_every,
+            d.snapshot_every,
             d.snapshot_bytes / 1024
         );
     }
@@ -391,7 +449,7 @@ fn cmd_crash_test(g: &GenArgs, crashes: usize, dir: &PathBuf) -> Result<()> {
 
     let run = |pdir: &PathBuf, crash_after: Option<u64>| -> Result<std::process::ExitStatus> {
         let mut c = std::process::Command::new(&exe);
-        c.args(["run", "--checkpoint-every", "2500", "--input"]).arg(&input).arg("--dir").arg(pdir);
+        c.args(["run", "--sync-every", "500", "--snapshot-every", "20000", "--input"]).arg(&input).arg("--dir").arg(pdir);
         if let Some(n) = crash_after {
             c.arg("--crash-after").arg(n.to_string());
         }

@@ -33,9 +33,27 @@ pub struct Pipeline {
     output: LogWriter<Output>,
     /// Highest output seq durably in `output.cmlog`.
     persisted_out: u64,
-    checkpoint_every: u64,
-    since_checkpoint: u64,
+    durability: Durability,
+    since_sync: u64,
+    since_snapshot: u64,
     scratch: Vec<Output>,
+}
+
+/// How often to make progress durable.
+#[derive(Debug, Clone, Copy)]
+pub struct Durability {
+    /// Group commit: fsync the input and output logs every N events. Events after the
+    /// last sync can be lost in a power failure and must be redelivered upstream
+    /// (they are deduplicated by `event_id`).
+    pub sync_every: u64,
+    /// Snapshot engine state every N events. Bounds recovery replay length.
+    pub snapshot_every: u64,
+}
+
+impl Default for Durability {
+    fn default() -> Self {
+        Durability { sync_every: 1_000, snapshot_every: 250_000 }
+    }
 }
 
 /// What happened during [`Pipeline::open`].
@@ -48,7 +66,7 @@ pub struct Recovery {
 }
 
 impl Pipeline {
-    pub fn open(dir: &Path, cfg: Config, checkpoint_every: u64) -> io::Result<(Self, Recovery)> {
+    pub fn open(dir: &Path, cfg: Config, durability: Durability) -> io::Result<(Self, Recovery)> {
         std::fs::create_dir_all(dir)?;
         let snap_path = dir.join("engine.snap");
         let (engine, in_records, in_bytes) = if snap_path.exists() {
@@ -69,8 +87,12 @@ impl Pipeline {
             input,
             output,
             persisted_out,
-            checkpoint_every: checkpoint_every.max(1),
-            since_checkpoint: 0,
+            durability: Durability {
+                sync_every: durability.sync_every.max(1),
+                snapshot_every: durability.snapshot_every.max(1),
+            },
+            since_sync: 0,
+            since_snapshot: 0,
             scratch: Vec::new(),
         };
         let mut rec = Recovery { snapshot_input_records: in_records, ..Default::default() };
@@ -108,24 +130,34 @@ impl Pipeline {
         self.input.append(ev)?;
         self.engine.process(ev, &mut self.scratch);
         self.write_outputs()?;
-        self.since_checkpoint += 1;
-        if self.since_checkpoint >= self.checkpoint_every {
+        self.since_sync += 1;
+        self.since_snapshot += 1;
+        if self.since_snapshot >= self.durability.snapshot_every {
             self.checkpoint()?;
+        } else if self.since_sync >= self.durability.sync_every {
+            self.sync()?;
         }
         Ok(())
     }
 
-    /// Group commit: fsync both logs, then atomically replace the snapshot.
-    pub fn checkpoint(&mut self) -> io::Result<()> {
+    /// Group commit: fsync both logs.
+    pub fn sync(&mut self) -> io::Result<()> {
         self.input.sync()?;
         self.output.sync()?;
+        self.since_sync = 0;
+        Ok(())
+    }
+
+    /// fsync both logs, then atomically replace the snapshot.
+    pub fn checkpoint(&mut self) -> io::Result<()> {
+        self.sync()?;
         let snap = Snapshot {
             input_records: self.input.records(),
             input_bytes: self.input.position(),
             engine: self.engine.snapshot(),
         };
         write_atomic(&self.dir.join("engine.snap"), &bincode::serialize(&snap).map_err(io::Error::other)?)?;
-        self.since_checkpoint = 0;
+        self.since_snapshot = 0;
         Ok(())
     }
 

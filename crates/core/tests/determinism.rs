@@ -1,11 +1,13 @@
 //! Replay determinism, crash recovery and accuracy against generator ground truth.
 
 use clearmatch_core::digest::digest_of;
-use clearmatch_core::pipeline::{read_outputs, Pipeline};
+use clearmatch_core::pipeline::{read_outputs, Durability, Pipeline};
 use clearmatch_core::*;
 use clearmatch_gen::{evaluate, generate, GenConfig};
 use proptest::prelude::*;
 use rand::{Rng, SeedableRng};
+
+const DUR: Durability = Durability { sync_every: 100, snapshot_every: 700 };
 
 fn run_all(cfg: &Config, events: &[Event]) -> (Vec<Output>, Engine) {
     let mut e = Engine::new(cfg.clone());
@@ -76,7 +78,7 @@ fn crash_recovery_yields_identical_output_log() {
 
     // Reference: uninterrupted run.
     let ref_dir = base.join("ref");
-    let (mut p, _) = Pipeline::open(&ref_dir, cfg.clone(), 500).unwrap();
+    let (mut p, _) = Pipeline::open(&ref_dir, cfg.clone(), DUR).unwrap();
     for ev in &ds.events {
         p.ingest(ev).unwrap();
     }
@@ -90,7 +92,7 @@ fn crash_recovery_yields_identical_output_log() {
     let mut i = 0usize;
     let mut crashes = 0;
     while i < ds.events.len() {
-        let (mut p, rec) = Pipeline::open(&dir, cfg.clone(), 500).unwrap();
+        let (mut p, rec) = Pipeline::open(&dir, cfg.clone(), DUR).unwrap();
         // Resume from what the input log durably holds (lost unsynced events are redelivered,
         // as an upstream broker like Kafka would from the last committed offset).
         i = rec.snapshot_input_records as usize + rec.replayed_events as usize;
