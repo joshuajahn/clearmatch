@@ -8,8 +8,12 @@
 //! Recovery = restore the latest snapshot, then deterministically replay the input
 //! log from the snapshot's position. Outputs regenerated during replay carry the same
 //! sequence numbers as before the crash, so any that already reached `output.cmlog`
-//! are skipped. The result is an output log identical to an uninterrupted run:
-//! no lost and no duplicated matches.
+//! are skipped. Outputs whose input event did not survive the crash are first
+//! truncated away. The result is an output log identical to an uninterrupted run
+//! over the surviving input: no lost and no duplicated matches.
+//!
+//! The engine configuration is part of the snapshot; on recovery the snapshot's
+//! configuration wins, because changing it mid-stream would break replay equivalence.
 
 use crate::engine::{Config, Engine};
 use crate::event::Event;
@@ -78,6 +82,16 @@ impl Pipeline {
             (Engine::new(cfg), 0, 0)
         };
         let input = LogWriter::<Event>::open(&dir.join("input.cmlog"))?;
+        if input.position() < in_bytes {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "input log is shorter than the snapshot covers (corrupt frame inside durable region)",
+            ));
+        }
+        // The two logs are flushed independently, so after a crash the output log may hold
+        // outputs of input events that never became durable. Drop them: they will be
+        // regenerated (or not) by replaying the input that did survive.
+        truncate_outputs_after(&dir.join("output.cmlog"), input.records())?;
         let output = LogWriter::<Output>::open(&dir.join("output.cmlog"))?;
         // Output seqs are gap-free from 1, so the record count is the last persisted seq.
         let persisted_out = output.records();
@@ -193,4 +207,25 @@ impl Pipeline {
 /// Read a whole output log.
 pub fn read_outputs(path: &Path) -> io::Result<Vec<Output>> {
     LogReader::<Output>::open(path)?.collect()
+}
+
+/// Truncate an output log after the last record produced by input `<= max_input_seq`.
+fn truncate_outputs_after(path: &Path, max_input_seq: u64) -> io::Result<()> {
+    if !path.exists() {
+        return Ok(());
+    }
+    let mut r = LogReader::<Output>::open(path)?;
+    let mut keep = 0;
+    loop {
+        match r.next_record() {
+            Ok(Some(o)) if o.input_seq <= max_input_seq => keep = r.offset(),
+            _ => break,
+        }
+    }
+    let f = std::fs::OpenOptions::new().write(true).open(path)?;
+    if f.metadata()?.len() > keep {
+        f.set_len(keep)?;
+        f.sync_all()?;
+    }
+    Ok(())
 }

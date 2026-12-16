@@ -126,6 +126,7 @@ enum Timer {
     VenueDeadline(u64),
     PrintDeadline(u64),
     GcMatch(u64),
+    GcBreak(u64),
     GcRecord(Source, u64),
 }
 
@@ -252,14 +253,19 @@ impl Engine {
     // ---------------------------------------------------------------- input
 
     fn process_inner(&mut self, ev: &Event) {
-        // Reject events too old to reconcile safely. Checked before the dedupe
-        // table so that pruning that table can never change behaviour.
+        // Exact redeliveries are dropped first, so at-least-once upstream delivery
+        // never produces spurious LateEvent breaks while the key is remembered.
+        let fp = ev.fingerprint();
+        if self.seen.get(&(ev.source, ev.event_id)) == Some(&fp) {
+            self.stats.duplicates += 1;
+            return;
+        }
+        // Reject events too old to reconcile safely (their records may be forgotten).
         let horizon = self.watermark.saturating_sub(self.cfg.retention);
         if self.watermark != Nanos::MIN && ev.event_time < horizon {
             self.emit_simple_break(BreakKind::LateEvent, ev);
             return;
         }
-        let fp = ev.fingerprint();
         match self.seen.get(&(ev.source, ev.event_id)) {
             Some(&f) if f == fp => {
                 self.stats.duplicates += 1;
@@ -410,11 +416,7 @@ impl Engine {
                 }
                 let _ = venue;
                 if old_venue_ref != 0 {
-                    if let Some(p) = self.prints.get_mut(&old_venue_ref) {
-                        if p.linked_fill == id {
-                            p.linked_fill = 0;
-                        }
-                    }
+                    self.unlink_print(old_venue_ref, id);
                     self.venue_index.remove(&old_venue_ref);
                 }
                 let rec = self.fills.get_mut(&id).unwrap();
@@ -428,9 +430,13 @@ impl Engine {
             rec.status = Status::Cancelled;
             let gc = rec.ev.event_time.saturating_add(self.cfg.retention);
             self.timers.insert((gc, Timer::GcRecord(Source::Broker, id)));
-            // A cancelled print link is released.
+            // A cancelled fill releases its print, which must again find a confirmation.
             if ev.venue_ref != 0 {
+                self.unlink_print(ev.venue_ref, id);
                 self.venue_index.remove(&ev.venue_ref);
+            }
+            if ev.order_ref == 0 {
+                self.retry_ambiguous_near(ev.key(), ev.event_time);
             }
         } else {
             // A late confirmation can resolve a break already declared on the internal it references.
@@ -662,9 +668,11 @@ impl Engine {
     /// (newly available) fill are searched: any allocation without it was already tried.
     fn try_match_internal(&mut self, id: u64, fixed: Option<u64>) -> bool {
         let Some(rec) = self.internals.get(&id) else { return false };
-        if rec.status != Status::Open || (fixed.is_some() && rec.ambiguous) {
+        if rec.status != Status::Open {
             return false;
         }
+        // An ambiguous booking gets a full search: the new fill may break the tie.
+        let fixed = if rec.ambiguous { None } else { fixed };
         let (key, t, qty, notional) = (rec.ev.key(), rec.ev.event_time, rec.ev.qty, rec.ev.notional());
         let claimed = self.claimed_fills(id, key);
         let cq: i64 = claimed.iter().map(|f| self.fills[f].ev.qty.raw()).sum();
@@ -695,6 +703,10 @@ impl Engine {
                 self.internals.get_mut(&id).unwrap().ambiguous = true;
                 false
             }
+            Search::None if fixed.is_none() => {
+                self.internals.get_mut(&id).unwrap().ambiguous = false;
+                false
+            }
             Search::None | Search::Exhausted => false,
         }
     }
@@ -717,8 +729,7 @@ impl Engine {
         let fq = rec.ev.qty;
         let _ = (lo, hi);
         let ids = nearest(&book.internals, t, self.cfg.match_window, self.cfg.max_internal_tries, |i| {
-            let r = &self.internals[&i];
-            r.ev.qty >= fq && !r.ambiguous
+            self.internals[&i].ev.qty >= fq
         });
         for i in ids {
             if self.fills[&fid].status != Status::Open {
@@ -755,6 +766,28 @@ impl Engine {
             kind,
             notional_diff: fnot.raw() - inot.raw(),
         });
+        // Consuming free fills can resolve a neighbour's ambiguity.
+        let free: Vec<(Key, Nanos)> = self.matches[&mid]
+            .fills
+            .iter()
+            .map(|f| &self.fills[f].ev)
+            .filter(|e| e.order_ref == 0)
+            .map(|e| (e.key(), e.event_time))
+            .collect();
+        for (key, t) in free {
+            self.retry_ambiguous_near(key, t);
+        }
+    }
+
+    /// Re-run a full search for ambiguous bookings near `t` after the free-fill pool changed.
+    fn retry_ambiguous_near(&mut self, key: Key, t: Nanos) {
+        let Some(book) = self.books.get(&key) else { return };
+        let ids = nearest(&book.internals, t, self.cfg.match_window, self.cfg.max_internal_tries, |i| {
+            self.internals[&i].ambiguous
+        });
+        for i in ids {
+            self.try_match_internal(i, None);
+        }
     }
 
     /// Undo a match. Members are reopened (indexed, with fresh deadlines). Returns the fills.
@@ -826,10 +859,31 @@ impl Engine {
             return;
         }
         self.venue_index.insert(vref, fid);
+        // A late confirmation resolves the print's MissingBrokerConfirm break.
+        if let Some(Status::Broken(b)) = self.prints.get(&vref).map(|p| p.status) {
+            self.reopen(b);
+        }
         if let Some(p) = self.prints.get(&vref) {
             if p.status == Status::Open && p.linked_fill == 0 {
                 self.link(fid, vref);
             }
+        }
+    }
+
+    /// Detach `fid` from print `pid`. If the print's deadline already passed while it was
+    /// linked, re-arm it so a missing confirmation is still reported.
+    fn unlink_print(&mut self, pid: u64, fid: u64) {
+        let Some(p) = self.prints.get(&pid) else { return };
+        if p.linked_fill != fid {
+            return;
+        }
+        let (status, t, old) = (p.status, p.ev.event_time, p.deadline);
+        let dl = self.deadline_for(t);
+        let p = self.prints.get_mut(&pid).unwrap();
+        p.linked_fill = 0;
+        if status == Status::Open && old < self.watermark {
+            p.deadline = dl;
+            self.timers.insert((dl, Timer::PrintDeadline(pid)));
         }
     }
 
@@ -876,6 +930,7 @@ impl Engine {
                 Timer::VenueDeadline(id) => self.expire_venue(id, dl),
                 Timer::PrintDeadline(id) => self.expire_print(id, dl),
                 Timer::GcMatch(m) if include_gc => self.gc_match(m),
+                Timer::GcBreak(b) if include_gc => self.gc_break(b),
                 Timer::GcRecord(s, id) if include_gc => self.gc_record(s, id),
                 _ => {}
             }
@@ -930,8 +985,9 @@ impl Engine {
             source: None,
             event_id: None,
         });
-        let _ = t;
         self.breaks.insert(bid, rec);
+        let gc_at = t.saturating_add(self.cfg.retention);
+        self.timers.insert((gc_at, Timer::GcBreak(bid)));
         bid
     }
 
@@ -996,10 +1052,8 @@ impl Engine {
             self.unindex_fill(f);
         }
         let rec = BreakRec { internal: Some(id), fills, venue_fills: vec![], print: None };
-        let bid = self.new_break(rec, kind, Some(key), qty.raw(), aq, nd);
-        let _ = bid;
-        let gc = t.saturating_add(self.cfg.retention);
-        self.timers.insert((gc.max(dl), Timer::GcRecord(Source::Internal, id)));
+        self.new_break(rec, kind, Some(key), qty.raw(), aq, nd);
+        let _ = (t, dl);
     }
 
     fn expire_fill(&mut self, id: u64, dl: Nanos) {
@@ -1043,8 +1097,6 @@ impl Engine {
         self.unindex_fill(id);
         let rec = BreakRec { internal: None, fills: vec![id], venue_fills: vec![], print: None };
         self.new_break(rec, BreakKind::UnbookedFill, Some(key), 0, qty.raw(), 0);
-        let gc = t.saturating_add(self.cfg.retention);
-        self.timers.insert((gc.max(dl), Timer::GcRecord(Source::Broker, id)));
     }
 
     fn expire_venue(&mut self, id: u64, dl: Nanos) {
@@ -1054,7 +1106,7 @@ impl Engine {
         }
         let key = rec.ev.key();
         match rec.venue {
-            Venue::Linked(p) => {
+            Venue::Linked(p) if self.prints.contains_key(&p) => {
                 let pe = &self.prints[&p].ev;
                 let fe = &rec.ev;
                 if pe.qty == fe.qty && pe.price == fe.price && pe.symbol == fe.symbol && pe.side == fe.side {
@@ -1067,7 +1119,7 @@ impl Engine {
                     self.new_break(br, BreakKind::VenueMismatch, Some(key), eq, aq, nd);
                 }
             }
-            Venue::Pending => {
+            Venue::Pending | Venue::Linked(_) => {
                 let q = rec.ev.qty.raw();
                 let br = BreakRec { internal: None, fills: vec![], venue_fills: vec![id], print: None };
                 self.new_break(br, BreakKind::UnverifiedFill, Some(key), q, 0, 0);
@@ -1092,8 +1144,30 @@ impl Engine {
 
     // ------------------------------------------------------------------- gc
 
+    /// Earliest event time at which a record may be forgotten: past retention and with
+    /// no deadline of its own still pending.
+    fn quiescent_at(&self, r: &Rec) -> Nanos {
+        r.ev.event_time
+            .saturating_add(self.cfg.retention)
+            .max(r.deadline.saturating_add(1))
+            .max(r.venue_deadline.saturating_add(1))
+    }
+
+    /// GC of a decided group is all-or-nothing, and is postponed (re-armed) while any
+    /// member still has a pending deadline.
     fn gc_match(&mut self, mid: u64) {
-        let Some(m) = self.matches.remove(&mid) else { return };
+        let Some(m) = self.matches.get(&mid) else { return };
+        let mut at = self.internals.get(&m.internal).map_or(Nanos::MIN, |r| self.quiescent_at(r));
+        for f in &m.fills {
+            if let Some(r) = self.fills.get(f) {
+                at = at.max(self.quiescent_at(r));
+            }
+        }
+        if at >= self.watermark && self.watermark != Nanos::MAX {
+            self.timers.insert((at, Timer::GcMatch(mid)));
+            return;
+        }
+        let m = self.matches.remove(&mid).unwrap();
         self.stats.gc_records += 1 + m.fills.len() as u64;
         self.internals.remove(&m.internal);
         for f in m.fills {
@@ -1101,34 +1175,86 @@ impl Engine {
         }
     }
 
+    fn gc_break(&mut self, bid: u64) {
+        let Some(b) = self.breaks.get(&bid) else { return };
+        let st = Status::Broken(bid);
+        let internal = b.internal.filter(|i| self.internals.get(i).is_some_and(|r| r.status == st));
+        let fills: Vec<u64> = b.fills.iter().copied().filter(|f| self.fills.get(f).is_some_and(|r| r.status == st)).collect();
+        let print = b.print.filter(|p| self.prints.get(p).is_some_and(|r| r.status == st));
+        let mut at = Nanos::MIN;
+        if let Some(i) = internal {
+            at = at.max(self.quiescent_at(&self.internals[&i]));
+        }
+        for f in &fills {
+            at = at.max(self.quiescent_at(&self.fills[f]));
+        }
+        if let Some(p) = print {
+            at = at.max(self.quiescent_at(&self.prints[&p]));
+        }
+        if at >= self.watermark && self.watermark != Nanos::MAX {
+            self.timers.insert((at, Timer::GcBreak(bid)));
+            return;
+        }
+        // Venue-only members keep their own records (they may be matched); only the
+        // break entry goes.
+        self.breaks.remove(&bid);
+        if let Some(i) = internal {
+            self.internals.remove(&i);
+            self.stats.gc_records += 1;
+        }
+        for f in fills {
+            self.drop_fill(f);
+            self.stats.gc_records += 1;
+        }
+        if let Some(p) = print {
+            self.prints.remove(&p);
+            self.stats.gc_records += 1;
+        }
+    }
+
     fn drop_fill(&mut self, f: u64) {
         if let Some(r) = self.fills.remove(&f) {
-            if r.ev.venue_ref != 0 {
-                if self.venue_index.get(&r.ev.venue_ref) == Some(&f) {
-                    self.venue_index.remove(&r.ev.venue_ref);
+            if r.ev.venue_ref != 0 && self.venue_index.get(&r.ev.venue_ref) == Some(&f) {
+                self.venue_index.remove(&r.ev.venue_ref);
+            }
+            if let Venue::Linked(p) = r.venue {
+                if let Some(pr) = self.prints.get_mut(&p) {
+                    if pr.linked_fill == f {
+                        pr.linked_fill = 0;
+                    }
                 }
             }
         }
     }
 
+    /// Cancelled records and settled prints are collected individually.
     fn gc_record(&mut self, s: Source, id: u64) {
-        let status = match s {
-            Source::Internal => self.internals.get(&id).map(|r| r.status),
-            Source::Broker => self.fills.get(&id).map(|r| r.status),
-            Source::Exchange => self.prints.get(&id).map(|r| r.status),
+        let rec = match s {
+            Source::Internal => self.internals.get(&id),
+            Source::Broker => self.fills.get(&id),
+            Source::Exchange => self.prints.get(&id),
         };
-        let Some(status) = status else { return };
-        match status {
-            // Still live or matched (matched records are collected via GcMatch).
-            Status::Open | Status::Matched(_) => {
-                if s != Source::Exchange || status != Status::Open {
-                    return;
+        let Some(rec) = rec else { return };
+        let collectible = match (s, rec.status) {
+            (_, Status::Cancelled) => true,
+            (Source::Exchange, Status::Open) => true,
+            _ => false, // matched/broken records are collected with their group
+        };
+        if !collectible {
+            return;
+        }
+        let mut at = self.quiescent_at(rec);
+        // A print is evidence for its linked fill's venue check: keep it until that runs.
+        if s == Source::Exchange && rec.linked_fill != 0 {
+            if let Some(f) = self.fills.get(&rec.linked_fill) {
+                if f.venue == Venue::Linked(id) {
+                    at = at.max(f.venue_deadline.saturating_add(1));
                 }
             }
-            Status::Broken(b) => {
-                self.breaks.remove(&b);
-            }
-            Status::Cancelled => {}
+        }
+        if at >= self.watermark && self.watermark != Nanos::MAX {
+            self.timers.insert((at, Timer::GcRecord(s, id)));
+            return;
         }
         self.stats.gc_records += 1;
         match s {
