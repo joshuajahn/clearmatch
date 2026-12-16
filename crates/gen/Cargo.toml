@@ -1,0 +1,12 @@
+[package]
+name = "clearmatch-gen"
+description = "Seeded synthetic trade data generator with labeled injected errors"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+clearmatch-core = { path = "../core" }
+rand.workspace = true
+rand_chacha.workspace = true
+serde.workspace = true
