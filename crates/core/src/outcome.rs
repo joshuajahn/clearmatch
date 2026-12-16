@@ -10,7 +10,7 @@ pub enum MatchKind {
     Exact,
     /// One internal record against several broker fills found by constrained subset search.
     Split,
-    /// Broker echoed our order id; fills were grouped by reference (possibly topped up by search).
+    /// Broker echoed our order id; fills were grouped by that reference.
     ByRef,
 }
 

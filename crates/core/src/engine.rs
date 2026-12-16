@@ -5,7 +5,8 @@
 //! byte-identical output sequence. To guarantee that:
 //! * only *event time* is used (never the wall clock);
 //! * every collection whose iteration order can influence a decision is a
-//!   `BTreeMap`/`BTreeSet`; hash maps are used only for point lookups;
+//!   `BTreeMap`/`BTreeSet`; hash maps (unseeded FxHash) are used only for
+//!   point lookups and are never iterated;
 //! * ties are always broken by explicit keys (time distance, then id).
 //!
 //! # Lifecycle
@@ -21,6 +22,8 @@ use crate::outcome::{BreakKind, MatchKind, Outcome, Output, UnmatchReason};
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+
+const SEEN_BUCKET: Nanos = 100_000_000;
 
 /// Tunables. All durations are in event-time nanoseconds.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -39,6 +42,10 @@ pub struct Config {
     pub max_candidates: usize,
     /// Max number of fills in one split allocation.
     pub max_split: usize,
+    /// Max DFS nodes per subset search (bounds worst-case latency).
+    pub search_budget: u32,
+    /// When a fill arrives, max open bookings (nearest in time) it is offered to.
+    pub max_internal_tries: usize,
 }
 
 impl Default for Config {
@@ -46,10 +53,12 @@ impl Default for Config {
         Config {
             match_window: 2_000_000_000,
             allowed_lateness: 1_000_000_000,
-            retention: 60_000_000_000,
+            retention: 10_000_000_000,
             price_tolerance: 1,
             max_candidates: 16,
             max_split: 6,
+            search_budget: 2_000,
+            max_internal_tries: 8,
         }
     }
 }
@@ -132,24 +141,27 @@ pub struct Stats {
     pub reopened: u64,
     pub venue_verified: u64,
     pub subset_searches: u64,
+    pub search_exhausted: u64,
     pub gc_records: u64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Engine {
     cfg: Config,
-    /// (source, event_id) -> (payload fingerprint, event_time). Lookup only.
-    seen: FxHashMap<(Source, u64), (u64, Nanos)>,
-    internals: BTreeMap<u64, Rec>,
-    fills: BTreeMap<u64, Rec>,
-    prints: BTreeMap<u64, Rec>,
-    books: BTreeMap<Key, Book>,
-    /// internal id -> open fills that reference it.
-    claims: BTreeMap<u64, BTreeSet<u64>>,
+    /// (source, event_id) -> payload fingerprint. Lookup only.
+    seen: FxHashMap<(Source, u64), u64>,
+    /// Dedupe keys bucketed by event-time second, so expiry is incremental.
+    seen_buckets: BTreeMap<Nanos, Vec<(Source, u64)>>,
+    internals: FxHashMap<u64, Rec>,
+    fills: FxHashMap<u64, Rec>,
+    prints: FxHashMap<u64, Rec>,
+    books: FxHashMap<Key, Book>,
+    /// internal id -> open fills that reference it (ordered, so iteration is deterministic).
+    claims: FxHashMap<u64, BTreeSet<u64>>,
     /// exchange exec id -> broker fill id.
     venue_index: FxHashMap<u64, u64>,
-    matches: BTreeMap<u64, MatchRec>,
-    breaks: BTreeMap<u64, BreakRec>,
+    matches: FxHashMap<u64, MatchRec>,
+    breaks: FxHashMap<u64, BreakRec>,
     timers: BTreeSet<(Nanos, Timer)>,
     max_time: Nanos,
     watermark: Nanos,
@@ -168,6 +180,8 @@ enum Search {
     Unique(Vec<u64>),
     /// Two or more allocations of the same (minimal) size; first one found is kept for diagnostics.
     Ambiguous(Vec<u64>),
+    /// Search budget ran out before the space was covered.
+    Exhausted,
 }
 
 impl Engine {
@@ -175,14 +189,15 @@ impl Engine {
         Engine {
             cfg,
             seen: FxHashMap::default(),
-            internals: BTreeMap::new(),
-            fills: BTreeMap::new(),
-            prints: BTreeMap::new(),
-            books: BTreeMap::new(),
-            claims: BTreeMap::new(),
+            seen_buckets: BTreeMap::new(),
+            internals: FxHashMap::default(),
+            fills: FxHashMap::default(),
+            prints: FxHashMap::default(),
+            books: FxHashMap::default(),
+            claims: FxHashMap::default(),
             venue_index: FxHashMap::default(),
-            matches: BTreeMap::new(),
-            breaks: BTreeMap::new(),
+            matches: FxHashMap::default(),
+            breaks: FxHashMap::default(),
             timers: BTreeSet::new(),
             max_time: Nanos::MIN,
             watermark: Nanos::MIN,
@@ -246,7 +261,7 @@ impl Engine {
         }
         let fp = ev.fingerprint();
         match self.seen.get(&(ev.source, ev.event_id)) {
-            Some(&(f, _)) if f == fp => {
+            Some(&f) if f == fp => {
                 self.stats.duplicates += 1;
                 return;
             }
@@ -255,7 +270,9 @@ impl Engine {
                 return;
             }
             None => {
-                self.seen.insert((ev.source, ev.event_id), (fp, ev.event_time));
+                self.seen.insert((ev.source, ev.event_id), fp);
+                let bucket = ev.event_time.div_euclid(SEEN_BUCKET);
+                self.seen_buckets.entry(bucket).or_default().push((ev.source, ev.event_id));
             }
         }
         if ev.event_time > self.max_time {
@@ -343,7 +360,7 @@ impl Engine {
             self.timers.insert((gc, Timer::GcRecord(Source::Internal, id)));
         } else {
             self.open_internal(id);
-            self.try_match_internal(id);
+            self.try_match_internal(id, None);
         }
         for f in released {
             self.retry_fill(f);
@@ -428,7 +445,7 @@ impl Engine {
             self.retry_fill(id);
         }
         if let Some(i) = released_internal {
-            self.try_match_internal(i);
+            self.try_match_internal(i, None);
         }
         for f in released_fills {
             if f != id {
@@ -571,56 +588,81 @@ impl Engine {
         qty.raw().unsigned_abs() as i128 * self.cfg.price_tolerance as i128
     }
 
-    /// Open free fills in the internal's key and time window, nearest in time first.
+    /// Up to `max_candidates` open free fills in the key and time window, nearest in time
+    /// first (ties by id). Walks outward from `t`, so cost is independent of book depth.
     fn candidates(&self, key: Key, t: Nanos, max_qty: i64) -> Vec<u64> {
         let Some(book) = self.books.get(&key) else { return vec![] };
-        let lo = t.saturating_sub(self.cfg.match_window);
-        let hi = t.saturating_add(self.cfg.match_window);
-        let mut c: Vec<(i64, u64)> = book
-            .free_fills
-            .range((lo, 0)..=(hi, u64::MAX))
-            .filter(|(_, f)| self.fills[f].ev.qty.raw() <= max_qty)
-            .map(|&(ft, f)| ((ft - t).abs(), f))
-            .collect();
-        c.sort_unstable();
-        c.truncate(self.cfg.max_candidates);
-        c.into_iter().map(|(_, f)| f).collect()
+        let w = self.cfg.match_window;
+        nearest(&book.free_fills, t, w, self.cfg.max_candidates, |f| self.fills[&f].ev.qty.raw() <= max_qty)
     }
 
-    /// Find a set of fills (from `cands`) whose quantities sum to `need` and whose notional
-    /// is within `tol` of `target`. Smallest set size wins; two solutions of that size is
-    /// `Ambiguous`.
-    fn subset_search(&mut self, cands: &[u64], need: i64, target: i128, tol: i128) -> Search {
+    /// Find a set of fills (from `cands`, plus `fixed` if given) whose quantities sum to
+    /// `need` and whose notional is within `tol` of `target`. The smallest set size wins;
+    /// two solutions of that size is `Ambiguous`. The DFS is capped at
+    /// `Config::search_budget` nodes, which keeps worst-case latency bounded on dense
+    /// books; exhausting it is reported as `Exhausted` and nothing is matched.
+    fn subset_search(&mut self, cands: &[u64], fixed: Option<u64>, need: i64, target: i128, tol: i128) -> Search {
         self.stats.subset_searches += 1;
+        let (mut need, mut target, mut base) = (need, target, 0usize);
+        if let Some(f) = fixed {
+            let e = &self.fills[&f].ev;
+            need -= e.qty.raw();
+            target -= e.notional().raw();
+            base = 1;
+            if need < 0 {
+                return Search::None;
+            }
+            if need == 0 {
+                return if target.abs() <= tol { Search::Unique(vec![f]) } else { Search::None };
+            }
+        }
         if need <= 0 || cands.is_empty() {
             return Search::None;
         }
         // Sort by qty desc (ties by id) so prefix bounds prune effectively.
         let mut items: Vec<(i64, i128, u64)> = cands
             .iter()
+            .filter(|&&f| Some(f) != fixed)
             .map(|f| {
                 let e = &self.fills[f].ev;
                 (e.qty.raw(), e.notional().raw(), *f)
             })
             .collect();
         items.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.2.cmp(&b.2)));
-        let max_k = self.cfg.max_split.min(items.len());
+        let max_k = self.cfg.max_split.saturating_sub(base).min(items.len());
+        let mut budget = self.cfg.search_budget;
         for k in 1..=max_k {
             let mut found: Vec<Vec<usize>> = Vec::new();
             let mut stack = Vec::with_capacity(k);
-            dfs(&items, k, 0, need, 0, target, tol, &mut stack, &mut found);
+            let mut ctx = Dfs { items: &items, k, target, tol, budget: &mut budget, stack: &mut stack, found: &mut found };
+            ctx.run(0, need, 0);
+            let ids = |v: &Vec<usize>| {
+                let mut r: Vec<u64> = fixed.into_iter().collect();
+                r.extend(v.iter().map(|&i| items[i].2));
+                r
+            };
             match found.len() {
+                0 if budget == 0 => {
+                    self.stats.search_exhausted += 1;
+                    return Search::Exhausted;
+                }
                 0 => continue,
-                1 => return Search::Unique(found[0].iter().map(|&i| items[i].2).collect()),
-                _ => return Search::Ambiguous(found[0].iter().map(|&i| items[i].2).collect()),
+                1 if budget > 0 => return Search::Unique(ids(&found[0])),
+                1 => {
+                    self.stats.search_exhausted += 1;
+                    return Search::Exhausted;
+                }
+                _ => return Search::Ambiguous(ids(&found[0])),
             }
         }
         Search::None
     }
 
-    fn try_match_internal(&mut self, id: u64) -> bool {
+    /// Try to complete internal `id`. With `fixed`, only allocations that include that
+    /// (newly available) fill are searched: any allocation without it was already tried.
+    fn try_match_internal(&mut self, id: u64, fixed: Option<u64>) -> bool {
         let Some(rec) = self.internals.get(&id) else { return false };
-        if rec.status != Status::Open {
+        if rec.status != Status::Open || (fixed.is_some() && rec.ambiguous) {
             return false;
         }
         let (key, t, qty, notional) = (rec.ev.key(), rec.ev.event_time, rec.ev.qty, rec.ev.notional());
@@ -632,36 +674,28 @@ impl Engine {
         if need < 0 {
             return false;
         }
-        if need == 0 {
-            if (cn - notional.raw()).abs() <= tol && !claimed.is_empty() {
+        if !claimed.is_empty() {
+            // The broker is echoing our id for this order: allocate by reference only.
+            // Topping up with unreferenced fills could steal another order's fill that
+            // merely looks identical (same key, qty and price), so we wait instead.
+            if need == 0 && (cn - notional.raw()).abs() <= tol {
                 self.do_match(id, claimed, MatchKind::ByRef);
                 return true;
             }
             return false;
         }
         let cands = self.candidates(key, t, need);
-        match self.subset_search(&cands, need, notional.raw() - cn, tol) {
-            Search::Unique(mut s) => {
-                let kind = if !claimed.is_empty() {
-                    MatchKind::ByRef
-                } else if s.len() == 1 {
-                    MatchKind::Exact
-                } else {
-                    MatchKind::Split
-                };
-                let mut all = claimed;
-                all.append(&mut s);
-                self.do_match(id, all, kind);
+        match self.subset_search(&cands, fixed, need, notional.raw(), tol) {
+            Search::Unique(s) => {
+                let kind = if s.len() == 1 { MatchKind::Exact } else { MatchKind::Split };
+                self.do_match(id, s, kind);
                 true
             }
             Search::Ambiguous(_) => {
                 self.internals.get_mut(&id).unwrap().ambiguous = true;
                 false
             }
-            Search::None => {
-                self.internals.get_mut(&id).unwrap().ambiguous = false;
-                false
-            }
+            Search::None | Search::Exhausted => false,
         }
     }
 
@@ -674,18 +708,23 @@ impl Engine {
         }
         let (key, t, oref) = (rec.ev.key(), rec.ev.event_time, rec.ev.order_ref);
         if oref != 0 {
-            self.try_match_internal(oref);
+            self.try_match_internal(oref, None);
             return;
         }
         let Some(book) = self.books.get(&key) else { return };
         let lo = t.saturating_sub(self.cfg.match_window);
         let hi = t.saturating_add(self.cfg.match_window);
-        let ids: Vec<u64> = book.internals.range((lo, 0)..=(hi, u64::MAX)).map(|&(_, i)| i).collect();
+        let fq = rec.ev.qty;
+        let _ = (lo, hi);
+        let ids = nearest(&book.internals, t, self.cfg.match_window, self.cfg.max_internal_tries, |i| {
+            let r = &self.internals[&i];
+            r.ev.qty >= fq && !r.ambiguous
+        });
         for i in ids {
             if self.fills[&fid].status != Status::Open {
                 break;
             }
-            self.try_match_internal(i);
+            self.try_match_internal(i, Some(fid));
         }
     }
 
@@ -811,11 +850,16 @@ impl Engine {
             self.watermark = wm;
             self.fire_timers(true);
         }
-        // Periodically prune the dedupe table; entries older than the horizon can
-        // never be consulted again because such events are rejected as LateEvent.
-        if self.input_seq % 65_536 == 0 {
-            let horizon = self.watermark.saturating_sub(self.cfg.retention);
-            self.seen.retain(|_, (_, t)| *t >= horizon);
+        // Prune the dedupe table one time bucket at a time. Entries older than the
+        // horizon can never be consulted again: such events are rejected as LateEvent.
+        let horizon = self.watermark.saturating_sub(self.cfg.retention);
+        while let Some(entry) = self.seen_buckets.first_entry() {
+            if (*entry.key() + 1) * SEEN_BUCKET > horizon {
+                break;
+            }
+            for k in entry.remove() {
+                self.seen.remove(&k);
+            }
         }
     }
 
@@ -929,12 +973,12 @@ impl Engine {
                 (BreakKind::PriceMismatch, vec![f], qty.raw(), n - notional.raw())
             } else {
                 let le: Vec<u64> = cands.iter().copied().filter(|f| self.fills[f].ev.qty <= qty).collect();
-                match self.subset_search(&le, qty.raw(), notional.raw(), i128::MAX / 4) {
+                match self.subset_search(&le, None, qty.raw(), notional.raw(), i128::MAX / 4) {
                     Search::Unique(s) | Search::Ambiguous(s) => {
                         let n: i128 = s.iter().map(|f| self.fills[f].ev.notional().raw()).sum();
                         (BreakKind::PriceMismatch, s, qty.raw(), n - notional.raw())
                     }
-                    Search::None => {
+                    Search::None | Search::Exhausted => {
                         // Unreferenced fills in the window that together fall short of the
                         // booking: most plausibly a partial confirmation.
                         let total: i64 = le.iter().map(|f| self.fills[f].ev.qty.raw()).sum();
@@ -1115,49 +1159,72 @@ impl Engine {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn dfs(
-    items: &[(i64, i128, u64)],
+/// Ids from a `(time, id)` set within `t ± window` satisfying `keep`, nearest to `t`
+/// first (ties: earlier time, then lower id), at most `limit` of them.
+fn nearest(set: &BTreeSet<(Nanos, u64)>, t: Nanos, window: Nanos, limit: usize, mut keep: impl FnMut(u64) -> bool) -> Vec<u64> {
+    let lo = t.saturating_sub(window);
+    let hi = t.saturating_add(window);
+    let mut left = set.range((lo, 0)..(t, 0)).rev().peekable();
+    let mut right = set.range((t, 0)..=(hi, u64::MAX)).peekable();
+    let mut out = Vec::with_capacity(limit.min(16));
+    while out.len() < limit {
+        let pick_left = match (left.peek(), right.peek()) {
+            (None, None) => break,
+            (Some(_), None) => true,
+            (None, Some(_)) => false,
+            (Some(&&(lt, _)), Some(&&(rt, _))) => (t - lt) <= (rt - t),
+        };
+        let &(_, id) = if pick_left { left.next().unwrap() } else { right.next().unwrap() };
+        if keep(id) {
+            out.push(id);
+        }
+    }
+    out
+}
+
+struct Dfs<'a> {
+    items: &'a [(i64, i128, u64)],
     k: usize,
-    start: usize,
-    need: i64,
-    not_acc: i128,
     target: i128,
     tol: i128,
-    stack: &mut Vec<usize>,
-    found: &mut Vec<Vec<usize>>,
-) {
-    if found.len() >= 2 {
-        return;
-    }
-    let slots = k - stack.len();
-    if slots == 0 {
-        if need == 0 && (not_acc - target).abs() <= tol {
-            found.push(stack.clone());
-        }
-        return;
-    }
-    for i in start..items.len() {
-        if items.len() - i < slots {
-            break;
-        }
-        let q = items[i].0;
-        // Items are sorted by qty descending: if even `slots` copies of this qty
-        // cannot reach `need`, no later item can either.
-        if (q as i128) * (slots as i128) < need as i128 {
-            break;
-        }
-        if q > need {
-            continue;
-        }
-        if slots == 1 && q != need {
-            continue;
-        }
-        stack.push(i);
-        dfs(items, k, i + 1, need - q, not_acc + items[i].1, target, tol, stack, found);
-        stack.pop();
-        if found.len() >= 2 {
+    budget: &'a mut u32,
+    stack: &'a mut Vec<usize>,
+    found: &'a mut Vec<Vec<usize>>,
+}
+
+impl Dfs<'_> {
+    fn run(&mut self, start: usize, need: i64, not_acc: i128) {
+        if self.found.len() >= 2 || *self.budget == 0 {
             return;
+        }
+        *self.budget -= 1;
+        let slots = self.k - self.stack.len();
+        if slots == 0 {
+            if need == 0 && (not_acc - self.target).abs() <= self.tol {
+                self.found.push(self.stack.clone());
+            }
+            return;
+        }
+        let items = self.items;
+        for i in start..items.len() {
+            if items.len() - i < slots {
+                break;
+            }
+            let q = items[i].0;
+            // Sorted by qty descending: if `slots` copies of this qty cannot reach
+            // `need`, no later item can either.
+            if (q as i128) * (slots as i128) < need as i128 {
+                break;
+            }
+            if q > need || (slots == 1 && q != need) {
+                continue;
+            }
+            self.stack.push(i);
+            self.run(i + 1, need - q, not_acc + items[i].1);
+            self.stack.pop();
+            if self.found.len() >= 2 || *self.budget == 0 {
+                return;
+            }
         }
     }
 }
