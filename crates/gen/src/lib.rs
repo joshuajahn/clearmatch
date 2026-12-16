@@ -446,6 +446,8 @@ pub struct Report {
     pub venue_detected: u64,
     pub venue_false: u64,
     pub matched_by_kind: BTreeMap<String, u64>,
+    /// "expected -> verdict" counts for injected breaks.
+    pub confusion: BTreeMap<String, u64>,
     pub breaks_by_kind: BTreeMap<String, u64>,
 }
 
@@ -528,6 +530,9 @@ pub fn evaluate(truth: &Truth, outputs: &[Output]) -> Report {
         rep.internals += 1;
         if v == Verdict::Broken(BreakKind::Ambiguous) {
             rep.ambiguous += 1;
+        }
+        if exp != Expect::Match {
+            *rep.confusion.entry(format!("{exp:?} -> {v:?}")).or_default() += 1;
         }
         match (exp, v) {
             (Expect::Match, Verdict::Matched) => rep.true_matches += 1,

@@ -915,7 +915,14 @@ impl Engine {
             (BreakKind::Ambiguous, vec![], 0, 0)
         } else {
             // Near-match diagnostics: find the most plausible counterpart to explain the break.
-            let cands = self.candidates(key, t, i64::MAX);
+            // Only use fills no other open booking could still claim, so a diagnosis never
+            // steals evidence from a trade that may yet match.
+            let contested = self.books.get(&key).is_some_and(|b| {
+                let lo = t.saturating_sub(2 * self.cfg.match_window);
+                let hi = t.saturating_add(2 * self.cfg.match_window);
+                b.internals.range((lo, 0)..=(hi, u64::MAX)).any(|&(_, i)| i != id)
+            });
+            let cands = if contested { vec![] } else { self.candidates(key, t, i64::MAX) };
             let same_qty: Vec<u64> = cands.iter().copied().filter(|f| self.fills[f].ev.qty == qty).collect();
             if let Some(&f) = same_qty.first() {
                 let n = self.fills[&f].ev.notional().raw();
@@ -927,7 +934,17 @@ impl Engine {
                         let n: i128 = s.iter().map(|f| self.fills[f].ev.notional().raw()).sum();
                         (BreakKind::PriceMismatch, s, qty.raw(), n - notional.raw())
                     }
-                    Search::None => (BreakKind::MissingConfirmation, vec![], 0, 0),
+                    Search::None => {
+                        // Unreferenced fills in the window that together fall short of the
+                        // booking: most plausibly a partial confirmation.
+                        let total: i64 = le.iter().map(|f| self.fills[f].ev.qty.raw()).sum();
+                        if !le.is_empty() && total < qty.raw() {
+                            let n: i128 = le.iter().map(|f| self.fills[f].ev.notional().raw()).sum();
+                            (BreakKind::QtyMismatch, le, total, n - notional.raw())
+                        } else {
+                            (BreakKind::MissingConfirmation, vec![], 0, 0)
+                        }
+                    }
                 }
             }
         };
@@ -957,6 +974,26 @@ impl Engine {
                     self.timers.insert((idl, Timer::FillDeadline(id)));
                     return;
                 }
+            }
+        }
+        if oref == 0 {
+            // An unreferenced fill may be the evidence that explains a nearby booking's
+            // break; keep it alive until every open booking it could belong to has expired.
+            let lo = t.saturating_sub(self.cfg.match_window);
+            let hi = t.saturating_add(self.cfg.match_window);
+            let later = self.books.get(&key).and_then(|b| {
+                b.internals
+                    .range((lo, 0)..=(hi, u64::MAX))
+                    .map(|(_, i)| self.internals[i].deadline)
+                    .filter(|&d| d > dl)
+                    .max()
+            });
+            if let Some(idl) = later {
+                // Fire strictly after the internal (timers at equal deadlines run internals first).
+                let r = self.fills.get_mut(&id).unwrap();
+                r.deadline = idl;
+                self.timers.insert((idl, Timer::FillDeadline(id)));
+                return;
             }
         }
         self.unindex_fill(id);

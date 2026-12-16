@@ -1,0 +1,20 @@
+[package]
+name = "clearmatch-cli"
+description = "ClearMatch command line: generate, run, recover, bench"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "clearmatch"
+path = "src/main.rs"
+
+[dependencies]
+clearmatch-core = { path = "../core" }
+clearmatch-gen = { path = "../gen" }
+clap.workspace = true
+anyhow.workspace = true
+hdrhistogram.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+bincode.workspace = true
